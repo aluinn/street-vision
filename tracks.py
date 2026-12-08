@@ -21,6 +21,7 @@ Usage:
 """
 
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -201,6 +202,58 @@ def smooth_track(samples, width, focal_px):
 
 
 # ---------------------------------------------------------------------------
+# Camera height and tilt, so the 3D camera can match the phone
+# ---------------------------------------------------------------------------
+
+# Used when a clip has too few people to measure from.
+DEFAULT_CAMERA = {"height_m": 1.4, "tilt_down_deg": 0.0, "measured": False}
+
+
+def estimate_camera(frames, focal_px, height):
+    """Work out how high the phone was held and how far it was tilted down.
+
+    For a person standing on flat ground, their feet appear lower in the
+    picture the closer they are. With a camera h meters up:
+
+        feet_row = horizon_row + h * (box_height / 1.7)
+
+    Fitting a straight line through (box_height / 1.7, feet_row) for every
+    fully visible person gives h (the slope) and the horizon row (where the
+    line starts). The horizon's distance above the middle of the picture
+    tells us the tilt.
+    """
+    xs, ys = [], []
+    for record in frames:
+        for obj in record["objects"]:
+            if obj["class"] == "person" and not obj["edges"] and obj["conf"] >= 0.5:
+                x1, y1, x2, y2 = obj["box"]
+                xs.append((y2 - y1) / distance.HEIGHT_M["person"])
+                ys.append(y2)
+    if len(xs) < 30:
+        return dict(DEFAULT_CAMERA)
+
+    def fit(xs, ys):
+        n = len(xs)
+        mx, my = sum(xs) / n, sum(ys) / n
+        sxx = sum((x - mx) ** 2 for x in xs)
+        slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx if sxx else 0
+        return slope, my - slope * mx
+
+    # Fit, drop the worst fifth (people on steps, odd boxes), and fit again.
+    for _ in range(3):
+        slope, start = fit(xs, ys)
+        misses = sorted(abs(y - (slope * x + start)) for x, y in zip(xs, ys))
+        limit = misses[int(len(misses) * 0.8)]
+        kept = [(x, y) for x, y in zip(xs, ys) if abs(y - (slope * x + start)) <= limit]
+        xs, ys = [x for x, _ in kept], [y for _, y in kept]
+    slope, horizon_row = fit(xs, ys)
+    tilt = math.degrees(math.atan((height / 2 - horizon_row) / focal_px))
+    if not (0.5 <= slope <= 4 and -30 <= tilt <= 30):
+        return dict(DEFAULT_CAMERA)  # an unlikely answer: don't trust it
+    return {"height_m": round(slope, 2), "tilt_down_deg": round(tilt, 1), "measured": True}
+
+
+# ---------------------------------------------------------------------------
 # Step 5: videos and the clip list
 # ---------------------------------------------------------------------------
 
@@ -330,6 +383,9 @@ def process(model, src, blurrer=None, name=None):
             del obj["t"]  # the frame already has the time
 
     # Step 5.
+    camera = estimate_camera(frames, focal_px, height)
+    if camera["measured"]:
+        print(f"  Phone held about {camera['height_m']} m up, tilted {camera['tilt_down_deg']}° down")
     payload = {
         "video": name,
         "width": width,
@@ -339,6 +395,7 @@ def process(model, src, blurrer=None, name=None):
         "seconds": round(len(frames) / fps, 2),
         "lens": {"mm_35_equivalent": mm, "long_side_fov_deg": round(fov, 2), "source": lens_source},
         "focal_px": round(focal_px, 1),
+        "camera": camera,
         "assumptions": {
             "heights_m": distance.HEIGHT_M,
             "note": "Distances are estimates from box height. at_most means the box is cut "

@@ -7,7 +7,8 @@
 //   - is light grey, like a car display, with a colored glow on the
 //     ground underneath that matches the class color in the tracked video
 //
-// makeModel(cls, color) returns { group, height, animate(t, speed) }.
+// makeModel(cls, color) returns { group, height, footprint, animate(t, speed) }.
+// footprint is the model's size on the ground in meters.
 // animate swings legs and spins wheels; speed is in meters per second.
 import * as THREE from "./vendor/three.module.js";
 
@@ -117,6 +118,7 @@ function makeCar(color) {
   return {
     group,
     height: 1.45,
+    footprint: { width: 1.8, length: 4.4 },
     animate(t, speed) {
       for (const w of wheels) w.rotation.x = (t * speed) / 0.34; // distance / radius = turn
     },
@@ -157,6 +159,7 @@ function makePerson(color) {
   return {
     group,
     height: 1.7,
+    footprint: { width: 0.5, length: 0.3 },
     animate(t, speed) {
       // Steps get bigger with speed, up to a brisk walk; standing still means no swing.
       const amount = Math.min(speed / 1.4, 1) * 0.5;
@@ -201,6 +204,7 @@ function makeBicycle(color) {
   return {
     group,
     height: 1.1,
+    footprint: { width: 0.6, length: 1.6 },
     animate(t, speed) {
       for (const w of wheels) w.rotation.x = (t * speed) / r;
     },
@@ -232,6 +236,7 @@ function makeMotorcycle(color) {
   return {
     group,
     height: 1.2,
+    footprint: { width: 0.8, length: 2.2 },
     animate(t, speed) {
       for (const w of wheels) w.rotation.x = (t * speed) / 0.32;
     },

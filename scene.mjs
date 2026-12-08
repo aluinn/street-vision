@@ -22,8 +22,6 @@ const predictButton = $("#toggle-predict");
 const originalButton = $("#show-original");
 const trackedButton = $("#show-tracked");
 
-// The phone is held at about chest height.
-const EYE_Y = 1.4;
 
 // Class colors, matching the tracked video. The models are in models.mjs.
 const COLOR = {
@@ -33,9 +31,9 @@ const COLOR = {
   motorcycle: 0x3cdcc8,
 };
 
-// Which way a model faces before we've seen it move (radians; 0 = towards
-// the camera). Parked cars and bikes usually stand side-on to the road.
-const START_HEADING = { person: 0, car: Math.PI / 2, bicycle: Math.PI / 2, motorcycle: Math.PI / 2 };
+// Vehicles that haven't moved yet face along the road (see roadHeading).
+// People face the camera.
+const VEHICLES = new Set(["car", "bicycle", "motorcycle"]);
 
 // What the page is showing right now.
 const view = { trails: true, predict: true, tracked: false, clip: null };
@@ -62,10 +60,39 @@ const sun = new THREE.DirectionalLight(0xffffff, 1.2);
 sun.position.set(-8, 14, 6);
 scene.add(sun);
 
-// Level camera where the phone was, looking straight down the street (-z).
+// The camera stands where the phone was, looking down the street (-z).
+// placeCamera sets its height and tilt for each clip.
 const camera = new THREE.PerspectiveCamera(45, 16 / 9, 0.1, 250);
-camera.position.set(0, EYE_Y, 0);
-camera.lookAt(0, EYE_Y, -1);
+
+function placeCamera(info) {
+  const height = info?.height_m ?? 1.4;
+  const tilt = ((info?.tilt_down_deg ?? 0) * Math.PI) / 180;
+  camera.position.set(0, height, 0);
+  camera.lookAt(0, height - Math.tan(tilt), -1); // a point 1 m ahead, lower by the tilt
+}
+
+// Which way the road runs, from how the moving vehicles in this clip
+// travelled. Parked cars face the same way. Returns an angle in radians
+// (0 = towards the camera), or "side-on" if nothing moved far enough.
+function roadHeading(tracks) {
+  let c = 0;
+  let s = 0;
+  for (const track of tracks.values()) {
+    if (!VEHICLES.has(track.class) || track.samples.length < 2) continue;
+    const first = track.samples[0];
+    const last = track.samples.at(-1);
+    const dx = last.x - first.x;
+    const dz = last.z - first.z;
+    const moved = Math.hypot(dx, dz);
+    if (moved < 3) continue;
+    // Doubling the angle makes "left" and "right" along the same road count
+    // as the same direction; halving it afterwards undoes that.
+    const angle = Math.atan2(dx, dz);
+    c += moved * Math.cos(2 * angle);
+    s += moved * Math.sin(2 * angle);
+  }
+  return c === 0 && s === 0 ? Math.PI / 2 : Math.atan2(s, c) / 2;
+}
 
 const renderer = new THREE.WebGLRenderer({ canvas: $("#view"), antialias: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
@@ -164,12 +191,14 @@ function clearActors() {
 
 function buildActors(data) {
   clearActors();
-  for (const track of samplesFor(data).values()) {
+  const tracks = samplesFor(data);
+  const road = roadHeading(tracks);
+  for (const track of tracks.values()) {
     const cls = COLOR[track.class] ? track.class : "car";
     const model = makeModel(cls, COLOR[cls]);
     const mesh = model.group;
     mesh.visible = false;
-    mesh.rotation.y = START_HEADING[cls];
+    mesh.rotation.y = VEHICLES.has(cls) ? road : 0;
     const trail = makeStrip(200, COLOR[cls], 0.03);
     const prediction = makeStrip(20, COLOR[cls], 0.04);
     scene.add(mesh, trail.mesh, prediction.mesh);
@@ -221,7 +250,6 @@ function show(t) {
       continue;
     }
     actor.mesh.visible = true;
-    actor.mesh.position.set(pose.x, 0, pose.z);
 
     // Is it moving? Same rules as the predicted path: not when standing
     // still, and not at speeds too fast to be real.
@@ -231,7 +259,23 @@ function show(t) {
     if (moving) turnTowards(actor.mesh, Math.atan2(v.vx, v.vz));
     actor.model.animate(t, moving ? speed : 0);
 
-    if (view.trails) drawTrail(actor.trail, trailAt(actor.samples, t));
+    // The distance is to the nearest part of the object, but the model is
+    // centered. Move it back from the camera by half its depth as seen
+    // from here, so its front is where the object was measured.
+    const away = Math.hypot(pose.x, pose.z) || 1;
+    const rx = pose.x / away;
+    const rz = pose.z / away;
+    const heading = actor.mesh.rotation.y;
+    const along = Math.abs(rx * Math.sin(heading) + rz * Math.cos(heading));
+    const across = Math.abs(rx * Math.cos(heading) - rz * Math.sin(heading));
+    const half = (along * actor.model.footprint.length + across * actor.model.footprint.width) / 2;
+    actor.mesh.position.set(pose.x + rx * half, 0, pose.z + rz * half);
+
+    // Trails only for things that really went somewhere: someone standing
+    // still would just leave a smudge of distance-estimate wobble.
+    const trail = view.trails ? trailAt(actor.samples, t) : [];
+    const travelled = trail.length > 1 ? Math.hypot(trail.at(-1).x - trail[0].x, trail.at(-1).z - trail[0].z) : 0;
+    if (travelled >= 1) drawTrail(actor.trail, trail);
     else actor.trail.mesh.visible = false;
 
     const guess = view.predict ? predictAt(actor.samples, t, actor.cls) : null;
@@ -371,6 +415,7 @@ async function loadClip(clip, startAt = 0) {
   privacy.className = data.blurred ? "privacy ok" : "privacy warn";
   document.documentElement.style.setProperty("--aspect", `${data.width} / ${data.height}`);
   camera.fov = vfovDeg(data.width, data.height, data.focal_px);
+  placeCamera(data.camera);
   buildActors(data);
   resize();
 
