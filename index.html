@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Street vision</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font: 16px/1.45 system-ui, sans-serif;
+      background: #10141a;
+      color: #e7eef6;
+    }
+    header { padding: 18px 20px 0; }
+    h1 { margin: 0 0 4px; font-size: 22px; }
+    header p, .hint { margin: 0; color: #a9b7c6; }
+    main {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+      padding: 16px 20px 8px;
+    }
+    h2 { margin: 0 0 8px; font-size: 14px; color: #c5d2df; }
+    video, #stage {
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      background: #000;
+      display: block;
+    }
+    #stage { position: relative; }
+    #view { width: 100%; height: 100%; display: block; }
+    #labels {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      pointer-events: none;
+    }
+    .tag {
+      position: absolute;
+      transform: translate(-50%, -120%);
+      padding: 2px 6px;
+      border-radius: 4px;
+      background: rgba(8, 12, 16, 0.78);
+      color: #f4f7fb;
+      font-size: 12px;
+      white-space: nowrap;
+    }
+    #status, .hint { padding: 8px 20px 20px; }
+    #status { color: #f0a0a0; }
+    #probe {
+      margin: 0;
+      padding: 0 20px 20px;
+      white-space: pre-wrap;
+      font: 12px/1.4 ui-monospace, monospace;
+      color: #c5d2df;
+    }
+    @media (max-width: 800px) {
+      main { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Street vision</h1>
+    <p>IMG_3667. The original clip is on the left. Simple shapes on the right stand where each person, car, and bike was seen.</p>
+  </header>
+  <main>
+    <section>
+      <h2>Original</h2>
+      <video id="clip" src="output/IMG_3667.MOV" controls playsinline preload="auto"></video>
+    </section>
+    <section>
+      <h2>3D scene</h2>
+      <div id="stage">
+        <canvas id="view"></canvas>
+        <div id="labels"></div>
+      </div>
+    </section>
+  </main>
+  <p id="status"></p>
+  <p class="hint">Press play on the clip. The shapes use that same time. Distances are estimates from how tall each box looks. A ? means the box was cut off.</p>
+  <pre id="probe" hidden></pre>
+  <script type="module" src="scene.mjs"></script>
+</body>
+</html>

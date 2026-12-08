@@ -1,0 +1,19 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Videos, results and model weights stay on your computer only.
+# Ultralytics downloads yolov8n.pt by itself the first time.
+output/
+*.pt
+*.mov
+*.MOV
+*.mp4
+*.MP4
+*.m4v
+
+# Secrets, if you ever add any
+.env
+
+.DS_Store
