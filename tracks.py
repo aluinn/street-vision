@@ -1,14 +1,21 @@
-"""Stage 3: stable ids and a JSON file for one video.
+"""Stage 3: stable ids, smoothed positions, and a JSON file for each video.
 
-Each person, car, or bike keeps the same id while it stays in view.
-A box that vanishes for a few frames and comes back keeps its id.
-Tracks shorter than a quarter of a second are left out.
-
-The web page reads output/<name>_tracks.json. Every frame lists
-time, class, box, and distance for the objects still in view.
+What it does, step by step:
+  1. Run YOLO on every frame (detect.py) and estimate distance (distance.py).
+  2. Give each box an id. A box on the next frame that overlaps where we
+     expected the object to be gets the same id. An object can vanish for a
+     few frames (hidden behind a pole) and keep its id.
+  3. Drop tracks shorter than a quarter of a second (they are usually mistakes).
+  4. Smooth each track over time, so shapes do not jitter.
+  5. Write three files into output/:
+       <name>_tracks.json    time, id, class, box, distance, position
+       <name>_original.mp4   a clean copy of the video for the web page
+                             (plays in every browser, no phone metadata)
+       <name>_tracked.mp4    the same video with boxes, ids and distances
+     and update output/clips.json, the list of clips the web page offers.
 
 Usage:
-    .venv/bin/python tracks.py output/IMG_3667.MOV
+    .venv/bin/python tracks.py path/to/clip.mov [more clips...]
 """
 
 import json
@@ -16,254 +23,352 @@ import sys
 from pathlib import Path
 
 import cv2
-from ultralytics import YOLO
 
 import detect
 import distance
+import lens
+
+OUT_DIR = Path("output")
+
+# A box must overlap the expected box by this much (30%) to keep the same id.
+IOU_MIN = 0.3
+# How long an object can vanish (behind a car, a pole...) and keep its id, in seconds.
+MAX_GAP_SECONDS = 1.0
+# When an object comes back after vanishing, its box center must be within this
+# many box-heights of where we expected it, and its height within 30%.
+REJOIN_DISTANCE = 0.6
+# Tracks seen for less than this many seconds are dropped as flicker.
+MIN_SECONDS = 0.25
+# Smoothing looks this many seconds before and after each moment.
+SMOOTH_SECONDS = 0.25
 
 
-def match_tracks(active, next_id, dets):
-    """Attach a stable id to each detection. Update the live track list."""
+# ---------------------------------------------------------------------------
+# Step 2: matching boxes between frames
+# ---------------------------------------------------------------------------
+
+def expected_box(track):
+    """Where we expect the track's box to be now, if it keeps moving the same way."""
+    x1, y1, x2, y2 = track["box"]
+    dx, dy = track["velocity"]
+    steps = min(track["gap"] + 1, 10)  # frames since we last saw it (guess at most 10 ahead)
+    return (x1 + dx * steps, y1 + dy * steps, x2 + dx * steps, y2 + dy * steps)
+
+
+def rejoin_score(track, det):
+    """For an object that vanished: how far (in box heights) the box is from where
+    we expected it. None if it is too far or a very different size."""
+    guess = expected_box(track)
+    guess_h = guess[3] - guess[1]
+    det_h = det["box"][3] - det["box"][1]
+    if guess_h <= 0 or not 0.7 <= det_h / guess_h <= 1.3:
+        return None
+    gx, gy = (guess[0] + guess[2]) / 2, (guess[1] + guess[3]) / 2
+    dx, dy = (det["box"][0] + det["box"][2]) / 2, (det["box"][1] + det["box"][3]) / 2
+    off = ((gx - dx) ** 2 + (gy - dy) ** 2) ** 0.5 / guess_h
+    return off if off <= REJOIN_DISTANCE else None
+
+
+def match_boxes(active, dets, next_id, max_gap):
+    """Give each detection an id. Returns (ids, active_tracks, next_id).
+
+    active is the list of tracks we are following. Each track is a dict with
+    its id, group, last box, velocity (pixels per frame) and gap (frames unseen).
+    Matching happens in two rounds:
+      1. boxes that overlap where we expected a track to be (the usual case);
+      2. leftovers: a box near where a recently vanished track was expected,
+         at a similar size (an object reappearing from behind something).
+    """
+    # Score every possible (track, detection) pair, best overlap first.
     pairs = []
     for ti, track in enumerate(active):
-        for bi, det in enumerate(dets):
-            if det["group"] != track["group"]:
+        guess = expected_box(track)
+        for di, det in enumerate(dets):
+            if detect.GROUP[det["class"]] != track["group"]:
                 continue
-            score = detect.iou(track["box"], det["box"])
-            if score >= detect.IOU_MIN:
-                pairs.append((score, ti, bi))
+            score = detect.iou(guess, det["box"])
+            if score >= IOU_MIN:
+                pairs.append((score, ti, di))
     pairs.sort(reverse=True)
 
-    matched_tracks = set()
-    matched_boxes = set()
-    ids = [None] * len(dets)
-    for _score, ti, bi in pairs:
-        if ti in matched_tracks or bi in matched_boxes:
-            continue
-        matched_tracks.add(ti)
-        matched_boxes.add(bi)
-        track = active[ti]
-        track["box"] = dets[bi]["box"]
-        track["gap"] = 0
-        track["hits"] += 1
-        label = dets[bi]["class"]
-        track["labels"][label] = track["labels"].get(label, 0) + 1
-        ids[bi] = track["id"]
-
-    still = []
+    # Round 2 pairs come after every round 1 pair. Smaller offset is better.
+    rejoin = []
     for ti, track in enumerate(active):
-        if ti in matched_tracks:
-            still.append(track)
+        if track["gap"] == 0:
             continue
-        track["gap"] += 1
-        if track["gap"] <= detect.MAX_GAP:
-            still.append(track)
-    active = still
+        for di, det in enumerate(dets):
+            if detect.GROUP[det["class"]] != track["group"]:
+                continue
+            off = rejoin_score(track, det)
+            if off is not None:
+                rejoin.append((-off, ti, di))
+    rejoin.sort(reverse=True)
 
-    for bi, det in enumerate(dets):
-        if bi in matched_boxes:
+    ids = [None] * len(dets)
+    used_tracks = set()
+    for _score, ti, di in pairs + rejoin:
+        if ti in used_tracks or ids[di] is not None:
             continue
-        track = {
-            "id": next_id,
-            "group": det["group"],
-            "box": det["box"],
-            "gap": 0,
-            "hits": 1,
-            "labels": {det["class"]: 1},
-        }
-        ids[bi] = next_id
-        next_id += 1
-        active.append(track)
+        used_tracks.add(ti)
+        track = active[ti]
+        new_box = dets[di]["box"]
+        # Velocity: how far the box center moved per frame, averaged gently.
+        steps = track["gap"] + 1
+        old_cx = (track["box"][0] + track["box"][2]) / 2
+        old_cy = (track["box"][1] + track["box"][3]) / 2
+        new_cx = (new_box[0] + new_box[2]) / 2
+        new_cy = (new_box[1] + new_box[3]) / 2
+        vx = (new_cx - old_cx) / steps
+        vy = (new_cy - old_cy) / steps
+        track["velocity"] = (0.5 * track["velocity"][0] + 0.5 * vx, 0.5 * track["velocity"][1] + 0.5 * vy)
+        track["box"] = new_box
+        track["gap"] = 0
+        ids[di] = track["id"]
 
-    return ids, active, next_id
+    # Tracks not seen this frame wait a few frames before we give up on them.
+    still_active = []
+    for ti, track in enumerate(active):
+        if ti not in used_tracks:
+            track["gap"] += 1
+        if track["gap"] <= max_gap:
+            still_active.append(track)
 
-
-def majority_label(labels):
-    return max(labels.items(), key=lambda item: item[1])[0]
-
-
-def process(model, src):
-    out_dir = Path("output")
-    out_dir.mkdir(exist_ok=True)
-    dst = out_dir / f"{src.stem}_tracks.json"
-
-    cap = cv2.VideoCapture(str(src))
-    cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
-    if not cap.isOpened():
-        print(f"Could not open {src}. Export it as an H.264 .mp4 and try again.")
-        return 1
-
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    if fps < 1:
-        fps = 30.0
-    frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    print(f"{src.name}: tracking people, cars, and bikes")
-
-    width = height = 0
-    focal_px = None
-    seen = 0
-    active = []
-    next_id = 1
-    # id -> track record, so short tracks can be dropped after the whole clip.
-    tracks = {}
-    frames = []
-    batch = []
-    batch_index = []
-
-    def flush():
-        nonlocal width, height, focal_px, seen, active, next_id
-        if not batch:
-            return
-        results = model.predict(batch, classes=list(detect.KEEP), conf=0.35, verbose=False)
-        for frame_i, frame, result in zip(batch_index, batch, results):
-            if focal_px is None:
-                height, width = frame.shape[:2]
-                focal_px = distance.focal_length_px(width)
-                print(f"  {width}x{height} at {fps:.1f} fps, about {frame_count} frames")
-
-            dets = []
-            if result.boxes is not None:
-                for box in result.boxes:
-                    name = detect.KEEP[int(box.cls[0])]
-                    xyxy = tuple(int(v) for v in box.xyxy[0])
-                    meters, clipped = distance.estimate_distance(name, xyxy, height, focal_px)
-                    if meters is None:
-                        continue
-                    dets.append(
-                        {
-                            "class": name,
-                            "group": detect.GROUP[name],
-                            "box": list(xyxy),
-                            "distance_m": round(meters, 1),
-                            "clipped": clipped,
-                            "conf": round(float(box.conf[0]), 2),
-                        }
-                    )
-
-            ids, active, next_id = match_tracks(active, next_id, dets)
-            objects = []
-            for det, track_id in zip(dets, ids):
-                record = tracks.get(track_id)
-                if record is None:
-                    record = {
-                        "id": track_id,
-                        "group": det["group"],
-                        "labels": {},
-                        "hits": 0,
-                        "start": round(frame_i / fps, 3),
-                        "end": round(frame_i / fps, 3),
-                    }
-                    tracks[track_id] = record
-                record["hits"] += 1
-                record["end"] = round(frame_i / fps, 3)
-                record["labels"][det["class"]] = record["labels"].get(det["class"], 0) + 1
-                objects.append(
-                    {
-                        "id": track_id,
-                        "class": det["class"],
-                        "box": det["box"],
-                        "distance_m": det["distance_m"],
-                        "clipped": det["clipped"],
-                        "conf": det["conf"],
-                    }
-                )
-
-            frames.append(
-                {
-                    "frame": frame_i,
-                    "t": round(frame_i / fps, 3),
-                    "objects": objects,
-                }
+    # Any detection left over is a new object.
+    for di, det in enumerate(dets):
+        if ids[di] is None:
+            still_active.append(
+                {"id": next_id, "group": detect.GROUP[det["class"]], "box": det["box"],
+                 "velocity": (0.0, 0.0), "gap": 0}
             )
-            seen += 1
-            if seen % 30 == 0:
-                total = f"{frame_count}" if frame_count > 0 else "?"
-                print(f"  {seen}/{total} frames")
-        batch.clear()
-        batch_index.clear()
+            ids[di] = next_id
+            next_id += 1
+    return ids, still_active, next_id
 
-    frame_i = 0
-    while True:
+
+# ---------------------------------------------------------------------------
+# Step 4: smoothing
+# ---------------------------------------------------------------------------
+
+def median(values):
+    ordered = sorted(values)
+    return ordered[len(ordered) // 2]
+
+
+def smooth(values, times, half_window):
+    """Average each value with its neighbours within half_window seconds.
+
+    First a median of 5 neighbours removes single-frame spikes,
+    then a plain average evens out the small wobble.
+    """
+    n = len(values)
+    spikes_removed = [median(values[max(0, i - 2) : i + 3]) for i in range(n)]
+    out = []
+    for i in range(n):
+        near = [spikes_removed[j] for j in range(n) if abs(times[j] - times[i]) <= half_window]
+        out.append(sum(near) / len(near))
+    return out
+
+
+def smooth_track(samples, width, focal_px):
+    """Add smoothed distance and ground position (x_m, z_m) to each sample of one track.
+
+    The camera is at (0, 0). x is meters to the right, z is meters forward
+    (negative, because the 3D scene looks down the -z axis).
+    """
+    # A box cut at the top or bottom looks too far away. If we saw the object
+    # fully a moment ago, it can't suddenly be farther than that.
+    last_full = None
+    fixed = []
+    for s in samples:
+        d = s["raw_distance_m"]
+        if s["at_most"] and last_full is not None:
+            d = min(d, last_full)
+        elif not s["at_most"]:
+            last_full = d
+        fixed.append(d)
+
+    times = [s["t"] for s in samples]
+    centers = [(s["box"][0] + s["box"][2]) / 2 for s in samples]
+    dist = smooth(fixed, times, SMOOTH_SECONDS)
+    cx = smooth(centers, times, SMOOTH_SECONDS)
+    for s, d, c in zip(samples, dist, cx):
+        s["distance_m"] = round(d, 2)
+        s["x_m"] = round((c - width / 2) / focal_px * d, 2)
+        s["z_m"] = round(-d, 2)
+
+
+# ---------------------------------------------------------------------------
+# Step 5: videos and the clip list
+# ---------------------------------------------------------------------------
+
+def label_for(obj):
+    return f"#{obj['id']} {obj['class']} {distance.format_distance(obj['distance_m'], obj['at_most'])}"
+
+
+def write_videos(src, frames, fps, name):
+    """Read the video again and write a clean copy plus a copy with boxes and ids."""
+    clean_path = OUT_DIR / f"{name}_original.mp4"
+    tracked_path = OUT_DIR / f"{name}_tracked.mp4"
+    cap, _, _ = detect.open_video(src)
+    clean = tracked = None
+    for record in frames:
         ok, frame = cap.read()
         if not ok:
             break
-        batch.append(frame)
-        batch_index.append(frame_i)
-        frame_i += 1
-        if len(batch) == 8:
-            flush()
-    flush()
+        if clean is None:
+            size = (frame.shape[1], frame.shape[0])
+            clean = detect.open_writer(clean_path, fps, size)
+            tracked = detect.open_writer(tracked_path, fps, size)
+        clean.write(frame)
+        for obj in record["objects"]:
+            x1, y1, x2, y2 = obj["box"]
+            color = detect.COLORS[obj["class"]]
+            cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+            detect.draw_label(frame, label_for(obj), x1, y1, color)
+        tracked.write(frame)
     cap.release()
+    if clean is not None:
+        clean.release()
+        tracked.release()
+    return clean_path, tracked_path
 
-    if seen == 0:
+
+def update_clip_list():
+    """Write output/clips.json listing every clip that has all three files."""
+    clips = []
+    for data in sorted(OUT_DIR.glob("*_tracks.json")):
+        name = data.name[: -len("_tracks.json")]
+        original = OUT_DIR / f"{name}_original.mp4"
+        tracked = OUT_DIR / f"{name}_tracked.mp4"
+        if original.exists() and tracked.exists():
+            clips.append({"name": name, "data": data.name, "original": original.name, "tracked": tracked.name})
+    (OUT_DIR / "clips.json").write_text(json.dumps(clips, indent=2))
+    return clips
+
+
+# ---------------------------------------------------------------------------
+# The whole pipeline for one video
+# ---------------------------------------------------------------------------
+
+def process(model, src, name=None):
+    name = name or src.stem
+    OUT_DIR.mkdir(exist_ok=True)
+    _, fps, _ = detect.open_video(src)
+    fov, mm, lens_source = lens.long_side_fov_deg(src)
+    print(f"\n{src.name}: tracking people, cars, and bikes")
+    print(f"  Lens: {mm:g}mm-equivalent, {fov:.1f}° across the long side ({lens_source})")
+
+    width = height = 0
+    focal_px = None
+    active = []
+    next_id = 1
+    frames = []  # one record per video frame
+    by_id = {}   # track id -> list of its samples, to smooth later
+
+    # Steps 1 and 2.
+    for i, frame, boxes in detect.frames_with_boxes(model, src):
+        if focal_px is None:
+            height, width = frame.shape[:2]
+            focal_px = distance.focal_length_px(width, height, fov)
+        dets = []
+        for det in boxes:
+            meters, edges, at_most = distance.estimate_distance(det["class"], det["box"], width, height, focal_px)
+            if meters is not None:
+                dets.append({**det, "raw_distance_m": meters, "edges": edges, "at_most": at_most})
+        ids, active, next_id = match_boxes(active, dets, next_id, round(MAX_GAP_SECONDS * fps))
+
+        objects = []
+        for det, track_id in zip(dets, ids):
+            obj = {
+                "id": track_id,
+                "class": det["class"],
+                "box": list(det["box"]),
+                "raw_distance_m": round(det["raw_distance_m"], 2),
+                "at_most": det["at_most"],
+                "edges": det["edges"],
+                "conf": round(det["conf"], 2),
+                "t": round(i / fps, 3),
+            }
+            objects.append(obj)
+            by_id.setdefault(track_id, []).append(obj)
+        frames.append({"frame": i, "t": round(i / fps, 3), "objects": objects})
+
+    if not frames:
         print(f"No frames read from {src}")
         return 1
 
-    min_hits = max(5, int(round(0.25 * fps)))
-    kept = [track for track in tracks.values() if track["hits"] >= min_hits]
-    kept.sort(key=lambda track: (track["start"], track["id"]))
-    remap = {track["id"]: index for index, track in enumerate(kept, start=1)}
+    # Step 3: keep tracks that last long enough, and number them 1, 2, 3...
+    min_frames = max(5, round(MIN_SECONDS * fps))
+    kept = [samples for samples in by_id.values() if len(samples) >= min_frames]
+    kept.sort(key=lambda samples: samples[0]["t"])
+    new_id = {samples[0]["id"]: n for n, samples in enumerate(kept, start=1)}
 
-    for frame in frames:
-        frame["objects"] = [
-            {**obj, "id": remap[obj["id"]]}
-            for obj in frame["objects"]
-            if obj["id"] in remap
-        ]
-
+    # Step 4.
     summary = []
-    counts = {"person": 0, "car": 0, "bike": 0}
-    for new_id, track in enumerate(kept, start=1):
-        label = majority_label(track["labels"])
-        counts[track["group"]] += 1
+    for samples in kept:
+        smooth_track(samples, width, focal_px)
+        classes = [s["class"] for s in samples]
+        main_class = max(set(classes), key=classes.count)  # most common label
         summary.append(
-            {
-                "id": new_id,
-                "class": label,
-                "group": track["group"],
-                "start": track["start"],
-                "end": track["end"],
-                "frames": track["hits"],
-            }
+            {"id": new_id[samples[0]["id"]], "class": main_class, "group": detect.GROUP[main_class],
+             "start": samples[0]["t"], "end": samples[-1]["t"], "frames": len(samples)}
         )
+    for record in frames:
+        record["objects"] = [obj for obj in record["objects"] if obj["id"] in new_id]
+        for obj in record["objects"]:
+            obj["id"] = new_id[obj["id"]]
+            del obj["t"]  # the frame already has the time
 
+    # Step 5.
     payload = {
-        "video": src.name,
+        "video": name,
         "width": width,
         "height": height,
-        "fps": round(fps, 2),
-        "frames_count": seen,
-        "seconds": round(seen / fps, 2),
-        "min_hits": min_hits,
+        "fps": round(fps, 3),
+        "frames_count": len(frames),
+        "seconds": round(len(frames) / fps, 2),
+        "lens": {"mm_35_equivalent": mm, "long_side_fov_deg": round(fov, 2), "source": lens_source},
+        "focal_px": round(focal_px, 1),
         "assumptions": {
-            "hfov_deg": distance.HFOV_DEG,
             "heights_m": distance.HEIGHT_M,
-            "note": "Distance is box height scaled by a typical phone camera. clipped means the box touches the top or bottom.",
+            "note": "Distances are estimates from box height. at_most means the box is cut "
+                    "at the top or bottom, so the object is probably closer. edges lists "
+                    "the frame edges a box touches. x_m and z_m are smoothed ground positions "
+                    "relative to the camera.",
         },
         "tracks": summary,
         "frames": frames,
     }
-    dst.write_text(json.dumps(payload))
-    print(f"Wrote {dst}")
-    print(
-        "Tracks kept at least 0.25s: "
-        f"person {counts['person']}, car {counts['car']}, bike {counts['bike']}"
-    )
-    print(f"Ids run from 1 to {len(summary)}. Shorter blips were dropped.")
+    data_path = OUT_DIR / f"{name}_tracks.json"
+    data_path.write_text(json.dumps(payload, separators=(",", ":")))
+    print("  Writing videos...")
+    clean_path, tracked_path = write_videos(src, frames, fps, name)
+
+    counts = {}
+    for track in summary:
+        counts[track["group"]] = counts.get(track["group"], 0) + 1
+    print(f"Wrote {data_path}, {clean_path}, {tracked_path}")
+    print(f"Objects followed for at least {MIN_SECONDS}s: "
+          + ", ".join(f"{group} {counts.get(group, 0)}" for group in ("person", "car", "bike")))
     return 0
 
 
 def main():
-    if len(sys.argv) != 2:
-        print("Usage: .venv/bin/python tracks.py output/IMG_3667.MOV")
+    if len(sys.argv) < 2:
+        print("Usage: .venv/bin/python tracks.py path/to/clip.mov [more clips...]")
         sys.exit(1)
-    src = Path(sys.argv[1])
-    if not src.is_file():
-        print(f"Could not find a video at {src}")
-        sys.exit(1)
-    print("Loading yolov8n.pt...")
-    model = YOLO("yolov8n.pt")
-    sys.exit(process(model, src))
+    sources = [Path(arg) for arg in sys.argv[1:]]
+    for src in sources:
+        if not src.is_file():
+            print(f"Could not find a video at {src}")
+            sys.exit(1)
+    model = detect.load_model()
+    status = 0
+    for src in sources:
+        status |= process(model, src)
+    clips = update_clip_list()
+    print(f"\noutput/clips.json lists {len(clips)} clip(s) for the web page.")
+    sys.exit(status)
 
 
 if __name__ == "__main__":
