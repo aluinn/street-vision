@@ -11,6 +11,7 @@ const video = $("#clip");
 const stage = $("#stage");
 const labels = $("#labels");
 const status = $("#status");
+const privacy = $("#privacy");
 const select = $("#clip-select");
 const playButton = $("#play");
 const scrub = $("#scrub");
@@ -350,6 +351,10 @@ async function loadClip(clip, startAt = 0) {
   const data = await response.json();
 
   view.clip = clip;
+  privacy.textContent = data.blurred
+    ? "Faces and number plates are blurred in this clip."
+    : "Not blurred: don't share this clip publicly without running tracks.py --blur.";
+  privacy.className = data.blurred ? "privacy ok" : "privacy warn";
   document.documentElement.style.setProperty("--aspect", `${data.width} / ${data.height}`);
   camera.fov = vfovDeg(data.width, data.height, data.focal_px);
   buildActors(data);

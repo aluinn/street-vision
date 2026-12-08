@@ -16,6 +16,8 @@ What it does, step by step:
 
 Usage:
     .venv/bin/python tracks.py path/to/clip.mov [more clips...]
+    .venv/bin/python tracks.py --blur path/to/clip.mov    (blur faces and plates
+        in both videos; see blur.py. Tracking still uses the sharp original.)
 """
 
 import json
@@ -24,6 +26,7 @@ from pathlib import Path
 
 import cv2
 
+import blur
 import detect
 import distance
 import lens
@@ -205,8 +208,11 @@ def label_for(obj):
     return f"#{obj['id']} {obj['class']} {distance.format_distance(obj['distance_m'], obj['at_most'])}"
 
 
-def write_videos(src, frames, fps, name):
-    """Read the video again and write a clean copy plus a copy with boxes and ids."""
+def write_videos(src, frames, fps, name, blur_areas=None):
+    """Read the video again and write a clean copy plus a copy with boxes and ids.
+
+    blur_areas, if given, lists faces and plates to blur in each frame (blur.py).
+    """
     clean_path = OUT_DIR / f"{name}_original.mp4"
     tracked_path = OUT_DIR / f"{name}_tracked.mp4"
     cap, _, _ = detect.open_video(src)
@@ -219,6 +225,8 @@ def write_videos(src, frames, fps, name):
             size = (frame.shape[1], frame.shape[0])
             clean = detect.open_writer(clean_path, fps, size)
             tracked = detect.open_writer(tracked_path, fps, size)
+        if blur_areas is not None:
+            blur.apply_blur(frame, blur.areas_near(blur_areas, record["frame"]))
         clean.write(frame)
         for obj in record["objects"]:
             x1, y1, x2, y2 = obj["box"]
@@ -241,7 +249,9 @@ def update_clip_list():
         original = OUT_DIR / f"{name}_original.mp4"
         tracked = OUT_DIR / f"{name}_tracked.mp4"
         if original.exists() and tracked.exists():
-            clips.append({"name": name, "data": data.name, "original": original.name, "tracked": tracked.name})
+            blurred = json.loads(data.read_text()).get("blurred", False)
+            clips.append({"name": name, "data": data.name, "original": original.name,
+                          "tracked": tracked.name, "blurred": blurred})
     (OUT_DIR / "clips.json").write_text(json.dumps(clips, indent=2))
     return clips
 
@@ -250,7 +260,7 @@ def update_clip_list():
 # The whole pipeline for one video
 # ---------------------------------------------------------------------------
 
-def process(model, src, name=None):
+def process(model, src, blurrer=None, name=None):
     name = name or src.stem
     OUT_DIR.mkdir(exist_ok=True)
     _, fps, _ = detect.open_video(src)
@@ -336,13 +346,15 @@ def process(model, src, name=None):
                     "the frame edges a box touches. x_m and z_m are smoothed ground positions "
                     "relative to the camera.",
         },
+        "blurred": blurrer is not None,
         "tracks": summary,
         "frames": frames,
     }
     data_path = OUT_DIR / f"{name}_tracks.json"
     data_path.write_text(json.dumps(payload, separators=(",", ":")))
+    blur_areas = blurrer.find_all(src) if blurrer else None
     print("  Writing videos...")
-    clean_path, tracked_path = write_videos(src, frames, fps, name)
+    clean_path, tracked_path = write_videos(src, frames, fps, name, blur_areas)
 
     counts = {}
     for track in summary:
@@ -354,18 +366,22 @@ def process(model, src, name=None):
 
 
 def main():
-    if len(sys.argv) < 2:
-        print("Usage: .venv/bin/python tracks.py path/to/clip.mov [more clips...]")
+    args = sys.argv[1:]
+    use_blur = "--blur" in args
+    args = [arg for arg in args if arg != "--blur"]
+    if not args:
+        print("Usage: .venv/bin/python tracks.py [--blur] path/to/clip.mov [more clips...]")
         sys.exit(1)
-    sources = [Path(arg) for arg in sys.argv[1:]]
+    sources = [Path(arg) for arg in args]
     for src in sources:
         if not src.is_file():
             print(f"Could not find a video at {src}")
             sys.exit(1)
     model = detect.load_model()
+    blurrer = blur.Blurrer(model) if use_blur else None
     status = 0
     for src in sources:
-        status |= process(model, src)
+        status |= process(model, src, blurrer)
     clips = update_clip_list()
     print(f"\noutput/clips.json lists {len(clips)} clip(s) for the web page.")
     sys.exit(status)

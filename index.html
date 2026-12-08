@@ -33,6 +33,9 @@
     button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     button[aria-pressed="true"] { background: #1e3a55; border-color: var(--accent); }
 
+    .privacy { font-size: 13px; }
+    .privacy.ok { color: #9fd8a4; }
+    .privacy.warn { color: #f0b37a; }
     .estimate {
       margin: 12px 20px 0; padding: 8px 12px; border-radius: 6px;
       background: #2b2414; border: 1px solid #6b5520; color: #f3dca0;
@@ -84,6 +87,7 @@
   <header>
     <h1>Street vision</h1>
     <label>Clip <select id="clip-select" aria-label="Choose a clip"></select></label>
+    <span id="privacy" class="privacy"></span>
   </header>
 
   <p class="estimate" role="note">
