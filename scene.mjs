@@ -4,7 +4,8 @@
 // place every shape, trail and predicted path for that moment. So one
 // play/pause button and one time slider control both sides.
 import * as THREE from "./vendor/three.module.js";
-import { poseAt, predictAt, samplesFor, trailAt, vfovDeg } from "./placement.mjs";
+import { makeModel } from "./models.mjs";
+import { MAX_SPEED, poseAt, predictAt, samplesFor, stillSpeed, trailAt, velocityAt, vfovDeg } from "./placement.mjs";
 
 const $ = (selector) => document.querySelector(selector);
 const video = $("#clip");
@@ -24,13 +25,17 @@ const trackedButton = $("#show-tracked");
 // The phone is held at about chest height.
 const EYE_Y = 1.4;
 
-// Box sizes in meters: width, height, length. Colors match the tracked video.
-const SHAPE = {
-  person: { size: [0.5, 1.7, 0.4], color: 0xff8c3c },
-  car: { size: [1.8, 1.5, 4.2], color: 0x2896ff },
-  bicycle: { size: [0.6, 1.1, 1.8], color: 0x5ac850 },
-  motorcycle: { size: [0.8, 1.2, 2.2], color: 0x3cdcc8 },
+// Class colors, matching the tracked video. The models are in models.mjs.
+const COLOR = {
+  person: 0xff8c3c,
+  car: 0x2896ff,
+  bicycle: 0x5ac850,
+  motorcycle: 0x3cdcc8,
 };
+
+// Which way a model faces before we've seen it move (radians; 0 = towards
+// the camera). Parked cars and bikes usually stand side-on to the road.
+const START_HEADING = { person: 0, car: Math.PI / 2, bicycle: Math.PI / 2, motorcycle: Math.PI / 2 };
 
 // What the page is showing right now.
 const view = { trails: true, predict: true, tracked: false, clip: null };
@@ -65,12 +70,6 @@ camera.lookAt(0, EYE_Y, -1);
 const renderer = new THREE.WebGLRenderer({ canvas: $("#view"), antialias: true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 
-const boxGeometry = {};
-const boxMaterial = {};
-for (const [name, spec] of Object.entries(SHAPE)) {
-  boxGeometry[name] = new THREE.BoxGeometry(...spec.size);
-  boxMaterial[name] = new THREE.MeshLambertMaterial({ color: spec.color });
-}
 
 // ---------------------------------------------------------------------------
 // Flat strips on the ground, used for trails (solid) and predictions (dashes)
@@ -166,17 +165,19 @@ function clearActors() {
 function buildActors(data) {
   clearActors();
   for (const track of samplesFor(data).values()) {
-    const cls = SHAPE[track.class] ? track.class : "car";
-    const mesh = new THREE.Mesh(boxGeometry[cls], boxMaterial[cls]);
+    const cls = COLOR[track.class] ? track.class : "car";
+    const model = makeModel(cls, COLOR[cls]);
+    const mesh = model.group;
     mesh.visible = false;
-    const trail = makeStrip(200, SHAPE[cls].color, 0.03);
-    const prediction = makeStrip(20, SHAPE[cls].color, 0.04);
+    mesh.rotation.y = START_HEADING[cls];
+    const trail = makeStrip(200, COLOR[cls], 0.03);
+    const prediction = makeStrip(20, COLOR[cls], 0.04);
     scene.add(mesh, trail.mesh, prediction.mesh);
     const label = document.createElement("div");
     label.className = "tag";
     label.hidden = true;
     labels.append(label);
-    actors.push({ id: track.id, cls, height: SHAPE[cls].size[1], samples: track.samples, mesh, trail, prediction, label });
+    actors.push({ id: track.id, cls, model, height: model.height, samples: track.samples, mesh, trail, prediction, label });
   }
 }
 
@@ -196,6 +197,14 @@ function toScreen(x, y, z) {
   return { x: (scratch.x * 0.5 + 0.5) * stage.clientWidth, y: (-scratch.y * 0.5 + 0.5) * stage.clientHeight };
 }
 
+// Turn smoothly instead of snapping: cover a fifth of the remaining turn
+// each screen refresh, going the short way round.
+function turnTowards(mesh, target) {
+  let diff = target - mesh.rotation.y;
+  diff = Math.atan2(Math.sin(diff), Math.cos(diff)); // wrap to -180°..180°
+  mesh.rotation.y += diff * 0.2;
+}
+
 function show(t) {
   const width = stage.clientWidth;
   const height = stage.clientHeight;
@@ -212,7 +221,15 @@ function show(t) {
       continue;
     }
     actor.mesh.visible = true;
-    actor.mesh.position.set(pose.x, actor.height / 2, pose.z);
+    actor.mesh.position.set(pose.x, 0, pose.z);
+
+    // Is it moving? Same rules as the predicted path: not when standing
+    // still, and not at speeds too fast to be real.
+    const v = velocityAt(actor.samples, t);
+    const speed = v ? Math.hypot(v.vx, v.vz) : 0;
+    const moving = speed >= stillSpeed(pose.distance) && speed <= (MAX_SPEED[actor.cls] ?? 25);
+    if (moving) turnTowards(actor.mesh, Math.atan2(v.vx, v.vz));
+    actor.model.animate(t, moving ? speed : 0);
 
     if (view.trails) drawTrail(actor.trail, trailAt(actor.samples, t));
     else actor.trail.mesh.visible = false;
@@ -220,9 +237,6 @@ function show(t) {
     const guess = view.predict ? predictAt(actor.samples, t, actor.cls) : null;
     if (guess) {
       drawPrediction(actor.prediction, guess.points);
-      // Turn the box to face where it's going.
-      const end = guess.points.at(-1);
-      actor.mesh.rotation.y = Math.atan2(end.x - pose.x, end.z - pose.z);
     } else {
       actor.prediction.mesh.visible = false;
     }

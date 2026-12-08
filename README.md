@@ -84,6 +84,10 @@ Each stage can also be run alone, which is handy for learning or checking:
 3. **Tracking:** a box gets the same ID as the track it overlaps most, after allowing for how that track was moving. An object hidden for up to 1 second (behind a pole, say) keeps its ID if it comes back near where it was expected, at a similar size. Tracks shorter than 0.25 s are dropped as flicker.
 4. **Smoothing:** each track's distance and position are smoothed over about half a second, which removes single-frame jumps and wobble. The smoothing looks a quarter of a second ahead as well as behind, which is fine because this isn't live.
 5. **3D scene ([Three.js](https://threejs.org/)):** the camera stands where the phone was, at 1.4 m, with the same field of view. If the phone moved or turned, the whole scene moves with it.
+   - Each object is a simple model built in code from basic shapes (`models.mjs`), so there are no model files to download.
+   - A coloured glow under each model matches the class colour in the tracked video.
+   - Moving objects turn to face where they're going: people swing their legs and wheels spin.
+   - Parked cars and bikes stand side-on to the road. The video doesn't show which way they face, so this is a guess.
 6. **Trails and predictions:**
    - Trails show the last 3 seconds and fade with age.
    - Predictions fit a straight line to the last 0.8 seconds of movement and extend it 2 seconds ahead.
