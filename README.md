@@ -78,8 +78,10 @@ Each stage can also be run alone, which is handy for learning or checking:
 ## How it works
 
 1. **Detection:** a pretrained [YOLOv8n](https://docs.ultralytics.com/) model finds people, cars, bicycles and motorcycles in each frame.
-2. **Distance:** `distance = focal length × real height ÷ box height`. The focal length comes from the lens info iPhones store in each video. Without that info, a typical phone camera is assumed.
-   - A box cut off at the **top or bottom** looks shorter, so its distance is a maximum. It's shown as `<12 m?`, and the object can't suddenly jump farther away than when it was last fully visible.
+2. **Distance:** two estimates, blended.
+   - **From box height:** `distance = focal length × real height ÷ box height`. The focal length comes from the lens info iPhones store in each video (a typical phone camera is assumed without it). This is about ±20%. A box cut off at the **top or bottom** looks shorter, so on its own it only gives a maximum, shown as `<12 m?`.
+   - **From the ground:** `tracks.py` first works out how high the phone was held and how far it was tilted, from where people's feet appear in the picture. After that, the row where feet or wheels touch the ground gives the distance directly: lower in the picture means closer. Close up this is accurate to about ±0.3 m, and it doesn't depend on how tall the object is.
+   - Each estimate counts by how reliable it usually is: the ground estimate up close, box height far away. If the feet or wheels are cut off, only box height is used.
    - A box cut off at the **left or right** keeps an honest distance, but its sideways position is less certain.
 3. **Tracking:** a box gets the same ID as the track it overlaps most, after allowing for how that track was moving. An object hidden for up to 1 second (behind a pole, say) keeps its ID if it comes back near where it was expected, at a similar size. Tracks shorter than 0.25 s are dropped as flicker.
 4. **Smoothing:** each track's distance and position are smoothed over about half a second, which removes single-frame jumps and wobble. The smoothing looks a quarter of a second ahead as well as behind, which is fine because this isn't live.
@@ -87,7 +89,9 @@ Each stage can also be run alone, which is handy for learning or checking:
    - Each object is a simple model built in code from basic shapes (`models.mjs`), so there are no model files to download.
    - A coloured glow under each model matches the class colour in the tracked video.
    - Moving objects turn to face where they're going: people swing their legs and wheels spin.
-   - Parked cars and bikes stand side-on to the road. The video doesn't show which way they face, so this is a guess.
+   - Parked cars face along the road.
+   - **The road** is worked out from where the cars are (they line up along it) and drawn with lanes, kerbs and pavements. This needs at least 3 cars; with fewer, a plain grid is shown instead. Motorcycles and bikes don't count, because they're often parked on the pavement.
+   - If a noisy distance puts a person inside a car, they're moved just outside it.
 6. **Trails and predictions:**
    - Trails show the last 3 seconds and fade with age.
    - Predictions fit a straight line to the last 0.8 seconds of movement and extend it 2 seconds ahead.
@@ -122,7 +126,8 @@ Neither needs a video or the YOLO model.
 ## Limits
 
 - It finds only people, cars, bicycles and motorcycles. Buses and trucks aren't shown in 3D.
-- The ground is assumed flat and the phone level.
+- The ground is assumed flat, and the road straight.
+- If the phone pans, the whole scene, road included, turns with it.
 - Distances assume typical sizes, so tall vans and buses read too close, and children read too far.
 - Audio is dropped from the processed videos.
 

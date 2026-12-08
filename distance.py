@@ -80,6 +80,44 @@ def estimate_distance(name, box, width, height, focal_px):
     return meters, edges, at_most
 
 
+def ground_distance(box, camera, focal_px, frame_height):
+    """Distance from where the object touches the ground, or None.
+
+    Once we know how high the phone was and how far it was tilted (tracks.py
+    works this out), the row of the picture where feet or wheels meet the
+    ground tells us the distance directly: the lower in the picture, the
+    closer. Seen from height h, a point an angle a below the horizon is
+    h / tan(a) meters away.
+
+    Close up this is far more accurate than box height, and it doesn't care
+    how tall the object is. Near the horizon (far away) it gets shaky.
+    """
+    y_bottom = box[3]
+    below_horizon = math.radians(camera["tilt_down_deg"]) + math.atan((y_bottom - frame_height / 2) / focal_px)
+    if below_horizon < math.radians(0.5):
+        return None  # at or above the horizon: no answer
+    return camera["height_m"] / math.tan(below_horizon)
+
+
+def combine_distances(from_height, from_ground, camera, focal_px):
+    """Blend the two estimates, trusting each one by how accurate it usually is.
+
+    From height: about +/- 20%. From the ground: a few pixels of error in
+    where the feet are, which matters more the farther away it is.
+    Each estimate counts in proportion to 1 / (its error squared).
+    """
+    if from_ground is None:
+        return from_height
+    if from_height is None:
+        return from_ground
+    height_error = 0.2 * from_height
+    pixel_error = 6
+    ground_error = math.hypot(from_ground**2 / (camera["height_m"] * focal_px) * pixel_error, 0.05 * from_ground)
+    w_height = 1 / height_error**2
+    w_ground = 1 / ground_error**2
+    return (from_height * w_height + from_ground * w_ground) / (w_height + w_ground)
+
+
 def format_distance(meters, at_most):
     shown = max(1, round(meters))
     if at_most:

@@ -33,6 +33,22 @@ def test_distance():
     assert distance.focal_length_px(1920, 1080, 70) == distance.focal_length_px(1080, 1920, 70)
 
 
+def test_ground_distance():
+    import math
+    camera = {"height_m": 1.6, "tilt_down_deg": 4.0}
+    focal, frame_h = 1332, 1080
+    for meters in (5, 10, 20):
+        # Where feet 'meters' away appear in the picture, then back again.
+        row = frame_h / 2 + focal * math.tan(math.atan(1.6 / meters) - math.radians(4))
+        found = distance.ground_distance((0, 0, 0, row), camera, focal, frame_h)
+        assert abs(found - meters) < 0.01, (meters, found)
+    # Above the horizon: no answer.
+    assert distance.ground_distance((0, 0, 0, 100), camera, focal, frame_h) is None
+    # Blending: close up, the ground estimate wins over a bad height guess.
+    blended = distance.combine_distances(14.0, 10.0, camera, focal)
+    assert 10.0 <= blended < 10.5, blended
+
+
 def test_tracking_keeps_ids():
     active, next_id = [], 1
     # A car moving right 10 px per frame keeps id 1.

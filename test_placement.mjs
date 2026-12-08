@@ -1,7 +1,7 @@
 // Checks for placement.mjs using made-up tracks (no video needed).
 // Run:  node test_placement.mjs
 import assert from "node:assert/strict";
-import { poseAt, predictAt, samplesFor, trailAt, velocityAt, vfovDeg } from "./placement.mjs";
+import { poseAt, predictAt, roadLayout, samplesFor, trailAt, velocityAt, vfovDeg } from "./placement.mjs";
 
 const close = (a, b, tol = 1e-6) => assert.ok(Math.abs(a - b) <= tol, `${a} is not close to ${b}`);
 
@@ -70,5 +70,25 @@ assert.equal(predictAt(hider, 2, "person"), null, "no prediction when out of vie
 const sprinter = Array.from({ length: 40 }, (_, i) => ({ t: i / 30, x: 20 * (i / 30), z: -10, distance: 10 }));
 assert.equal(predictAt(sprinter, 1.2, "person"), null);
 assert.ok(predictAt(sprinter, 1.2, "car"), "a car at 20 m/s is fine");
+
+// Road: four parked cars in a line running left to right, 10-13 m ahead.
+// The road should run sideways (heading 90°) with its middle about 11.5 m away.
+const parkedCars = new Map();
+[[-9, -10], [-3, -11], [3, -12], [9, -13]].forEach(([x, z], i) => {
+  const samples = Array.from({ length: 20 }, (_, k) => ({ t: k / 30, x, z, distance: -z }));
+  parkedCars.set(i, { id: i, class: "car", samples });
+});
+const road = roadLayout(parkedCars);
+assert.ok(road, "a road is found");
+// The cars go 18 m sideways and 3 m further away: that's the road's direction.
+// (A road has no "forwards", so angles half a turn apart count as the same.)
+const expected = Math.atan2(18, -3);
+const off = Math.abs(Math.sin(road.heading - expected));
+assert.ok(off < 0.02, `road follows the cars (heading ${road.heading}, expected ${expected})`);
+assert.ok(road.width >= 6.5 && road.width <= 12, "believable width");
+// Too few cars: no road rather than a guess.
+assert.equal(roadLayout(new Map([...parkedCars].slice(0, 2))), null);
+// Parked motorcycles don't count (they're often on the pavement).
+assert.equal(roadLayout(new Map([...parkedCars].map(([k, t]) => [k, { ...t, class: "motorcycle" }]))), null);
 
 console.log("placement ok");

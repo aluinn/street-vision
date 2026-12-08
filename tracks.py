@@ -366,6 +366,22 @@ def process(model, src, blurrer=None, name=None):
     kept.sort(key=lambda samples: samples[0]["t"])
     new_id = {samples[0]["id"]: n for n, samples in enumerate(kept, start=1)}
 
+    # Better distances: once we know the phone's height and tilt, also use
+    # where each object touches the ground (see distance.ground_distance).
+    camera = estimate_camera(frames, focal_px, height)
+    if camera["measured"]:
+        print(f"  Phone held about {camera['height_m']} m up, tilted {camera['tilt_down_deg']}° down")
+        for samples in kept:
+            for s in samples:
+                if "bottom" in s["edges"]:
+                    continue  # feet or wheels out of the picture: box height only
+                from_ground = distance.ground_distance(s["box"], camera, focal_px, height)
+                if from_ground is None:
+                    continue
+                from_height = None if s["at_most"] else s["raw_distance_m"]  # top cut: height is wrong
+                s["raw_distance_m"] = round(distance.combine_distances(from_height, from_ground, camera, focal_px), 2)
+                s["at_most"] = False
+
     # Step 4.
     summary = []
     for samples in kept:
@@ -383,9 +399,6 @@ def process(model, src, blurrer=None, name=None):
             del obj["t"]  # the frame already has the time
 
     # Step 5.
-    camera = estimate_camera(frames, focal_px, height)
-    if camera["measured"]:
-        print(f"  Phone held about {camera['height_m']} m up, tilted {camera['tilt_down_deg']}° down")
     payload = {
         "video": name,
         "width": width,

@@ -5,7 +5,7 @@
 // play/pause button and one time slider control both sides.
 import * as THREE from "./vendor/three.module.js";
 import { makeModel } from "./models.mjs";
-import { MAX_SPEED, poseAt, predictAt, samplesFor, stillSpeed, trailAt, velocityAt, vfovDeg } from "./placement.mjs";
+import { MAX_SPEED, poseAt, roadLayout, predictAt, samplesFor, stillSpeed, trailAt, velocityAt, vfovDeg } from "./placement.mjs";
 
 const $ = (selector) => document.querySelector(selector);
 const video = $("#clip");
@@ -31,7 +31,7 @@ const COLOR = {
   motorcycle: 0x3cdcc8,
 };
 
-// Vehicles that haven't moved yet face along the road (see roadHeading).
+// Vehicles that haven't moved yet face along the road (see roadLayout).
 // People face the camera.
 const VEHICLES = new Set(["car", "bicycle", "motorcycle"]);
 
@@ -71,27 +71,101 @@ function placeCamera(info) {
   camera.lookAt(0, height - Math.tan(tilt), -1); // a point 1 m ahead, lower by the tilt
 }
 
-// Which way the road runs, from how the moving vehicles in this clip
-// travelled. Parked cars face the same way. Returns an angle in radians
-// (0 = towards the camera), or "side-on" if nothing moved far enough.
-function roadHeading(tracks) {
-  let c = 0;
-  let s = 0;
-  for (const track of tracks.values()) {
-    if (!VEHICLES.has(track.class) || track.samples.length < 2) continue;
-    const first = track.samples[0];
-    const last = track.samples.at(-1);
-    const dx = last.x - first.x;
-    const dz = last.z - first.z;
-    const moved = Math.hypot(dx, dz);
-    if (moved < 3) continue;
-    // Doubling the angle makes "left" and "right" along the same road count
-    // as the same direction; halving it afterwards undoes that.
-    const angle = Math.atan2(dx, dz);
-    c += moved * Math.cos(2 * angle);
-    s += moved * Math.sin(2 * angle);
+// ---------------------------------------------------------------------------
+// The road: asphalt, lane markings, kerbs and pavements
+// ---------------------------------------------------------------------------
+
+const asphalt = new THREE.MeshLambertMaterial({ color: 0x1f232a });
+const pavementMaterial = new THREE.MeshLambertMaterial({ color: 0x55606f });
+const kerbMaterial = new THREE.MeshLambertMaterial({ color: 0x8c97a6 });
+const paintMaterial = new THREE.MeshBasicMaterial({ color: 0xc9d1db });
+let roadGroup = null;
+
+// A flat rectangle on the ground: `across` and `along` are its size.
+function flat(across, along, material, x, y) {
+  const geometry = new THREE.PlaneGeometry(across, along);
+  geometry.rotateX(-Math.PI / 2);
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.position.set(x, y, 0);
+  return mesh;
+}
+
+// Dashes along the road at `x` (across the road): 3 m of paint, 6 m gap.
+function dashes(x) {
+  const count = 45;
+  const geometry = new THREE.PlaneGeometry(0.15, 3);
+  geometry.rotateX(-Math.PI / 2);
+  const mesh = new THREE.InstancedMesh(geometry, paintMaterial, count);
+  const place = new THREE.Matrix4();
+  for (let i = 0; i < count; i += 1) {
+    place.makeTranslation(x, 0.015, -200 + i * 9);
+    mesh.setMatrixAt(i, place);
   }
-  return c === 0 && s === 0 ? Math.PI / 2 : Math.atan2(s, c) / 2;
+  return mesh;
+}
+
+// Build the road for one clip. The group is drawn as if the road ran along
+// z, then turned to the road's real direction. Inside it, x is "across the
+// road" and z is "along the road".
+function buildRoad(road) {
+  if (roadGroup) scene.remove(roadGroup);
+  roadGroup = null;
+  grid.visible = !road; // the plain grid only when there's no road to show
+  if (!road) return;
+
+  const group = new THREE.Group();
+  const half = road.width / 2;
+  const left = road.center - half;
+  const right = road.center + half;
+  const LENGTH = 400;
+  group.add(flat(road.width, LENGTH, asphalt, road.center, 0.005));
+
+  // Pavements on both sides. The camera stands on one of them, so that
+  // one reaches past the camera.
+  for (const [edge, side] of [[left, -1], [right, 1]]) {
+    // The camera is at 0. It's on this side if the edge lies between it and the road.
+    const cameraThisSide = side < 0 ? edge > 0 : edge < 0;
+    const pavementWidth = cameraThisSide ? Math.max(5, Math.abs(edge) + 3) : 5;
+    group.add(flat(pavementWidth, LENGTH, pavementMaterial, edge + (side * pavementWidth) / 2, 0.01));
+    const kerb = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.14, LENGTH), kerbMaterial);
+    kerb.position.set(edge + side * 0.125, 0.07, 0);
+    group.add(kerb);
+    group.add(flat(0.12, LENGTH, paintMaterial, edge - side * 0.35, 0.012)); // solid edge line
+  }
+
+  // Lane dividers: lanes about 3.3 m wide.
+  const lanes = Math.max(2, Math.round(road.width / 3.3));
+  for (let i = 1; i < lanes; i += 1) group.add(dashes(left + (road.width * i) / lanes));
+
+  group.rotation.y = road.heading;
+  scene.add(group);
+  roadGroup = group;
+}
+
+// People can't stand inside a car. If noisy distances put someone there,
+// move them to the nearest point just outside it.
+const PERSONAL_SPACE = 0.35;
+function keepPeopleOutOfVehicles(visible) {
+  const vehicles = visible.filter((a) => a.cls !== "person");
+  for (const person of visible) {
+    if (person.cls !== "person") continue;
+    const p = person.mesh.position;
+    for (const car of vehicles) {
+      const c = car.mesh.position;
+      const h = car.mesh.rotation.y;
+      const ax = Math.sin(h); // the car's length direction
+      const az = Math.cos(h);
+      let along = (p.x - c.x) * ax + (p.z - c.z) * az;
+      let across = (p.x - c.x) * az - (p.z - c.z) * ax;
+      const halfL = car.model.footprint.length / 2 + PERSONAL_SPACE;
+      const halfW = car.model.footprint.width / 2 + PERSONAL_SPACE;
+      if (Math.abs(along) >= halfL || Math.abs(across) >= halfW) continue; // not inside
+      // Step out through whichever side is closest.
+      if (halfL - Math.abs(along) < halfW - Math.abs(across)) along = Math.sign(along || 1) * halfL;
+      else across = Math.sign(across || 1) * halfW;
+      p.set(c.x + along * ax + across * az, 0, c.z + along * az - across * ax);
+    }
+  }
 }
 
 const renderer = new THREE.WebGLRenderer({ canvas: $("#view"), antialias: true });
@@ -192,13 +266,15 @@ function clearActors() {
 function buildActors(data) {
   clearActors();
   const tracks = samplesFor(data);
-  const road = roadHeading(tracks);
+  const road = roadLayout(tracks);
+  buildRoad(road);
+  const parkedHeading = road ? road.heading : Math.PI / 2; // side-on if we don't know
   for (const track of tracks.values()) {
     const cls = COLOR[track.class] ? track.class : "car";
     const model = makeModel(cls, COLOR[cls]);
     const mesh = model.group;
     mesh.visible = false;
-    mesh.rotation.y = VEHICLES.has(cls) ? road : 0;
+    mesh.rotation.y = VEHICLES.has(cls) ? parkedHeading : 0;
     const trail = makeStrip(200, COLOR[cls], 0.03);
     const prediction = makeStrip(20, COLOR[cls], 0.04);
     scene.add(mesh, trail.mesh, prediction.mesh);
@@ -238,6 +314,7 @@ function show(t) {
   const width = stage.clientWidth;
   const height = stage.clientHeight;
   const labeled = [];
+  const shown = []; // visible actors, with what their labels should say
 
   for (const actor of actors) {
     const pose = poseAt(actor.samples, t);
@@ -285,7 +362,14 @@ function show(t) {
       actor.prediction.mesh.visible = false;
     }
 
-    const point = toScreen(pose.x, actor.height + 0.2, pose.z);
+    shown.push({ actor, pose });
+  }
+
+  keepPeopleOutOfVehicles(shown.map((item) => item.actor));
+
+  for (const { actor, pose } of shown) {
+    const at = actor.mesh.position;
+    const point = toScreen(at.x, actor.height + 0.2, at.z);
     if (point && point.x >= 0 && point.x <= width && point.y >= 0 && point.y <= height) {
       actor.label.textContent = `#${actor.id} ${actor.cls} ${formatDistance(pose.distance, pose.atMost)}`;
       labeled.push({ actor, point, distance: pose.distance });

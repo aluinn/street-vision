@@ -146,3 +146,80 @@ export function predictAt(samples, t, cls = "car", seconds = PREDICT_SECONDS, st
   }
   return { points, speed };
 }
+
+// ---------------------------------------------------------------------------
+// The road: where it runs, worked out from the cars
+// ---------------------------------------------------------------------------
+
+// Only cars: motorcycles and bikes are often parked on the pavement.
+const ROAD_USERS = new Set(["car"]);
+
+function median(values) {
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[sorted.length >> 1];
+}
+
+function percentile(values, p) {
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.min(sorted.length - 1, Math.round((sorted.length - 1) * p))];
+}
+
+// Direction of the road from where cars are: parked and queued cars line up
+// along it. This finds the direction in which their positions spread out
+// most (a "principal axis"). null if they don't form a clear line.
+function headingFromPositions(points) {
+  if (points.length < 3) return null;
+  const mx = points.reduce((sum, p) => sum + p.x, 0) / points.length;
+  const mz = points.reduce((sum, p) => sum + p.z, 0) / points.length;
+  let xx = 0;
+  let zz = 0;
+  let xz = 0;
+  for (const p of points) {
+    xx += (p.x - mx) ** 2;
+    zz += (p.z - mz) ** 2;
+    xz += (p.x - mx) * (p.z - mz);
+  }
+  // The spread in the main direction vs across it.
+  const mid = (xx + zz) / 2;
+  const diff = Math.hypot((xx - zz) / 2, xz);
+  const along = mid + diff;
+  const across = mid - diff;
+  if (along < 3 * Math.max(across, 1e-6)) return null; // a blob, not a line
+  return Math.atan2(2 * xz, zz - xx) / 2;
+}
+
+// Direction of the road from how cars moved. Doubling the angle makes
+// "left" and "right" along the same road count as the same direction.
+function headingFromMovement(tracks) {
+  let c = 0;
+  let s = 0;
+  for (const track of tracks) {
+    const first = track.samples[0];
+    const last = track.samples.at(-1);
+    const moved = Math.hypot(last.x - first.x, last.z - first.z);
+    if (moved < 3) continue;
+    const angle = Math.atan2(last.x - first.x, last.z - first.z);
+    c += moved * Math.cos(2 * angle);
+    s += moved * Math.sin(2 * angle);
+  }
+  return c === 0 && s === 0 ? null : Math.atan2(s, c) / 2;
+}
+
+// The road as a straight strip: heading (radians, 0 = towards the camera),
+// a unit vector (nx, nz) pointing across it, how far its middle is from the
+// camera along that vector, and its width. null if there are too few cars.
+export function roadLayout(trackMap) {
+  const cars = [...trackMap.values()].filter((t) => ROAD_USERS.has(t.class) && t.samples.length >= 10);
+  if (cars.length < 3) return null; // too few cars to tell where the road is
+  const places = cars.map((t) => ({ x: median(t.samples.map((s) => s.x)), z: median(t.samples.map((s) => s.z)) }));
+  const heading = headingFromPositions(places) ?? headingFromMovement(cars);
+  if (heading == null) return null;
+  const nx = Math.cos(heading);
+  const nz = -Math.sin(heading);
+  const across = cars.flatMap((t) => t.samples.map((s) => s.x * nx + s.z * nz));
+  const low = percentile(across, 0.1);
+  const high = percentile(across, 0.9);
+  // Cars' centers spread over the lanes; add a car width, and keep it believable.
+  const width = Math.min(12, Math.max(6.5, high - low + 2));
+  return { heading, nx, nz, center: (low + high) / 2, width };
+}
