@@ -1,14 +1,29 @@
+// Draws the 3D scene and keeps it in step with the video.
+//
+// The video is the clock: every screen refresh we read video.currentTime and
+// place every shape, trail and predicted path for that moment. So one
+// play/pause button and one time slider control both sides.
 import * as THREE from "./vendor/three.module.js";
-import { poseAt, samplesFor, vfovDeg } from "./placement.mjs";
+import { poseAt, predictAt, samplesFor, trailAt, vfovDeg } from "./placement.mjs";
 
-const clip = document.querySelector("#clip");
-const stage = document.querySelector("#stage");
-const canvas = document.querySelector("#view");
-const labels = document.querySelector("#labels");
-const status = document.querySelector("#status");
+const $ = (selector) => document.querySelector(selector);
+const video = $("#clip");
+const stage = $("#stage");
+const labels = $("#labels");
+const status = $("#status");
+const select = $("#clip-select");
+const playButton = $("#play");
+const scrub = $("#scrub");
+const timeText = $("#time");
+const trailsButton = $("#toggle-trails");
+const predictButton = $("#toggle-predict");
+const originalButton = $("#show-original");
+const trackedButton = $("#show-tracked");
 
+// The phone is held at about chest height.
 const EYE_Y = 1.4;
 
+// Box sizes in meters: width, height, length. Colors match the tracked video.
 const SHAPE = {
   person: { size: [0.5, 1.7, 0.4], color: 0xff8c3c },
   car: { size: [1.8, 1.5, 4.2], color: 0x2896ff },
@@ -16,224 +31,369 @@ const SHAPE = {
   motorcycle: { size: [0.8, 1.2, 2.2], color: 0x3cdcc8 },
 };
 
-window.__errors = [];
-window.addEventListener("error", (event) => {
-  window.__errors.push(String(event.message));
-});
+// What the page is showing right now.
+const view = { trails: true, predict: true, tracked: false, clip: null };
 
-function formatDistance(meters, clipped) {
-  const shown = Math.max(1, Math.round(meters));
-  return clipped ? `~${shown} m?` : `~${shown} m`;
+// ---------------------------------------------------------------------------
+// The fixed parts of the scene: ground, grid, lights, camera, renderer
+// ---------------------------------------------------------------------------
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x101820);
+scene.fog = new THREE.Fog(0x101820, 45, 120);
+
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(200, 200), new THREE.MeshLambertMaterial({ color: 0x1a2430 }));
+ground.rotation.x = -Math.PI / 2; // a plane starts upright; lay it flat
+ground.position.set(0, 0, -60);
+scene.add(ground);
+
+const grid = new THREE.GridHelper(100, 50, 0x3d5166, 0x2a3a48); // 2 m squares
+grid.position.set(0, 0.01, -40);
+scene.add(grid);
+
+scene.add(new THREE.HemisphereLight(0xb9c6d6, 0x1a2430, 0.9));
+const sun = new THREE.DirectionalLight(0xffffff, 1.2);
+sun.position.set(-8, 14, 6);
+scene.add(sun);
+
+// Level camera where the phone was, looking straight down the street (-z).
+const camera = new THREE.PerspectiveCamera(45, 16 / 9, 0.1, 250);
+camera.position.set(0, EYE_Y, 0);
+camera.lookAt(0, EYE_Y, -1);
+
+const renderer = new THREE.WebGLRenderer({ canvas: $("#view"), antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+
+const boxGeometry = {};
+const boxMaterial = {};
+for (const [name, spec] of Object.entries(SHAPE)) {
+  boxGeometry[name] = new THREE.BoxGeometry(...spec.size);
+  boxMaterial[name] = new THREE.MeshLambertMaterial({ color: spec.color });
 }
 
-function makeShape(spec) {
-  const [w, h, d] = spec.size;
-  return {
-    geometry: new THREE.BoxGeometry(w, h, d),
-    material: new THREE.MeshLambertMaterial({ color: spec.color }),
-    height: h,
-  };
+// ---------------------------------------------------------------------------
+// Flat strips on the ground, used for trails (solid) and predictions (dashes)
+// ---------------------------------------------------------------------------
+
+// A strip is a mesh of quads lying on the ground. Each corner has its own
+// color with transparency (RGBA), which is how the lines fade.
+function makeStrip(maxQuads, color, height) {
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(maxQuads * 4 * 3), 3));
+  geometry.setAttribute("color", new THREE.BufferAttribute(new Float32Array(maxQuads * 4 * 4), 4));
+  const index = [];
+  for (let q = 0; q < maxQuads; q += 1) {
+    const a = q * 4;
+    index.push(a, a + 1, a + 2, a + 2, a + 1, a + 3);
+  }
+  geometry.setIndex(index);
+  const material = new THREE.MeshBasicMaterial({
+    vertexColors: true, transparent: true, depthWrite: false, side: THREE.DoubleSide,
+  });
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.frustumCulled = false; // its points change every frame
+  mesh.renderOrder = 1;
+  mesh.visible = false;
+  return { mesh, maxQuads, rgb: new THREE.Color(color), height };
 }
 
-const shapes = Object.fromEntries(
-  Object.entries(SHAPE).map(([name, spec]) => [name, makeShape(spec)])
-);
-
-function groundFacesUp(mesh) {
-  // PlaneGeometry faces local +Z. Tip it onto the ground and read the normal back.
-  const normal = new THREE.Vector3(0, 0, 1).applyQuaternion(mesh.quaternion);
-  return normal;
+// Fill a strip with quads. Each segment is {a, b, alphaA, alphaB}, where a
+// and b are ground points {x, z}. The strip stands up like a low ribbon:
+// seen from a phone at chest height, a flat line on the ground would look
+// almost invisible. Far away ribbons are taller so they stay visible.
+function drawSegments(strip, segments) {
+  const pos = strip.mesh.geometry.attributes.position;
+  const col = strip.mesh.geometry.attributes.color;
+  let q = 0;
+  for (const { a, b, alphaA, alphaB } of segments) {
+    if (q >= strip.maxQuads) break;
+    if (Math.hypot(b.x - a.x, b.z - a.z) < 1e-4) continue;
+    [[a, alphaA], [b, alphaB]].forEach(([p, alpha], k) => {
+      const tall = 0.06 + 0.012 * Math.abs(p.z);
+      const v = q * 4 + k * 2;
+      pos.setXYZ(v, p.x, strip.height, p.z); // bottom edge
+      pos.setXYZ(v + 1, p.x, strip.height + tall, p.z); // top edge
+      col.setXYZW(v, strip.rgb.r, strip.rgb.g, strip.rgb.b, alpha);
+      col.setXYZW(v + 1, strip.rgb.r, strip.rgb.g, strip.rgb.b, alpha);
+    });
+    q += 1;
+  }
+  strip.mesh.geometry.setDrawRange(0, q * 6);
+  pos.needsUpdate = true;
+  col.needsUpdate = true;
+  strip.mesh.visible = q > 0;
 }
 
-async function main() {
-  const response = await fetch("output/IMG_3667_tracks.json");
-  if (!response.ok) throw new Error("Could not load output/IMG_3667_tracks.json");
-  const data = await response.json();
-  const hfov = data.assumptions.hfov_deg;
+function drawTrail(strip, points) {
+  // Solid line: every point joined to the next. Opacity drops with age.
+  const fade = (age) => 0.85 * Math.max(0, 1 - age / 3);
+  const segments = [];
+  for (let i = 1; i < points.length; i += 1) {
+    segments.push({ a: points[i - 1], b: points[i], alphaA: fade(points[i - 1].age), alphaB: fade(points[i].age) });
+  }
+  drawSegments(strip, segments);
+}
 
-  const scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x101820);
-  scene.fog = new THREE.Fog(0x101820, 45, 120);
+function drawPrediction(strip, points) {
+  // Dotted line: join every other pair of points, leaving gaps between.
+  const fade = (ahead) => 0.9 * (1 - ahead / 2.6);
+  const segments = [];
+  for (let i = 1; i < points.length; i += 2) {
+    segments.push({ a: points[i - 1], b: points[i], alphaA: fade(points[i - 1].ahead), alphaB: fade(points[i].ahead) });
+  }
+  drawSegments(strip, segments);
+}
 
-  const camera = new THREE.PerspectiveCamera(vfovDeg(hfov, 16 / 9), 16 / 9, 0.1, 200);
-  // Level camera: image-right stays world +X, and straight ahead is -Z.
-  camera.position.set(0, EYE_Y, 0);
-  camera.up.set(0, 1, 0);
-  camera.lookAt(0, EYE_Y, -1);
+// ---------------------------------------------------------------------------
+// One "actor" per tracked object: a box, a label, a trail and a prediction
+// ---------------------------------------------------------------------------
 
-  const ground = new THREE.Mesh(
-    new THREE.PlaneGeometry(160, 160),
-    new THREE.MeshLambertMaterial({ color: 0x1a2430 })
-  );
-  ground.rotation.x = -Math.PI / 2;
-  ground.position.set(0, 0, -50);
-  scene.add(ground);
+let actors = [];
 
-  const grid = new THREE.GridHelper(80, 40, 0x3d5166, 0x2a3a48);
-  grid.position.set(0, 0.02, -30);
-  scene.add(grid);
+function clearActors() {
+  for (const actor of actors) {
+    scene.remove(actor.mesh, actor.trail.mesh, actor.prediction.mesh);
+    actor.trail.mesh.geometry.dispose();
+    actor.trail.mesh.material.dispose();
+    actor.prediction.mesh.geometry.dispose();
+    actor.prediction.mesh.material.dispose();
+    actor.label.remove();
+  }
+  actors = [];
+}
 
-  scene.add(new THREE.HemisphereLight(0xb9c6d6, 0x1a2430, 0.9));
-  const sun = new THREE.DirectionalLight(0xffffff, 1.2);
-  sun.position.set(-8, 14, 6);
-  scene.add(sun);
-
-  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-
-  const actors = [];
+function buildActors(data) {
+  clearActors();
   for (const track of samplesFor(data).values()) {
-    const shape = shapes[track.class] || shapes.car;
-    const mesh = new THREE.Mesh(shape.geometry, shape.material);
+    const cls = SHAPE[track.class] ? track.class : "car";
+    const mesh = new THREE.Mesh(boxGeometry[cls], boxMaterial[cls]);
     mesh.visible = false;
-    scene.add(mesh);
+    const trail = makeStrip(200, SHAPE[cls].color, 0.03);
+    const prediction = makeStrip(20, SHAPE[cls].color, 0.04);
+    scene.add(mesh, trail.mesh, prediction.mesh);
     const label = document.createElement("div");
     label.className = "tag";
     label.hidden = true;
     labels.append(label);
-    actors.push({
-      id: track.id,
-      cls: track.class,
-      height: shape.height,
-      samples: track.samples,
-      mesh,
-      label,
-    });
+    actors.push({ id: track.id, cls, height: SHAPE[cls].size[1], samples: track.samples, mesh, trail, prediction, label });
   }
+}
 
-  const scratch = new THREE.Vector3();
+// ---------------------------------------------------------------------------
+// Drawing one moment in time
+// ---------------------------------------------------------------------------
 
-  function resize() {
-    const width = stage.clientWidth;
-    const height = stage.clientHeight;
-    if (width < 2 || height < 2) return;
-    renderer.setSize(width, height, false);
-    camera.aspect = width / height;
-    camera.fov = vfovDeg(hfov, camera.aspect);
-    camera.updateProjectionMatrix();
-  }
+function formatDistance(meters, atMost) {
+  const shown = Math.max(1, Math.round(meters));
+  return atMost ? `<${shown} m?` : `~${shown} m`;
+}
 
-  function screenPoint(x, y, z) {
-    scratch.set(x, y, z);
-    scratch.project(camera);
-    if (scratch.z < 0 || scratch.z > 1) return null;
-    return {
-      x: (scratch.x * 0.5 + 0.5) * stage.clientWidth,
-      y: (-scratch.y * 0.5 + 0.5) * stage.clientHeight,
-    };
-  }
+const scratch = new THREE.Vector3();
+function toScreen(x, y, z) {
+  scratch.set(x, y, z).project(camera);
+  if (scratch.z < -1 || scratch.z > 1) return null; // behind the camera or too far
+  return { x: (scratch.x * 0.5 + 0.5) * stage.clientWidth, y: (-scratch.y * 0.5 + 0.5) * stage.clientHeight };
+}
 
-  function show(t) {
-    const width = stage.clientWidth;
-    const height = stage.clientHeight;
-    const labeled = [];
-    for (const actor of actors) {
-      const pose = poseAt(actor.samples, t);
-      if (!pose) {
-        actor.mesh.visible = false;
-        actor.label.hidden = true;
-        continue;
-      }
-      actor.mesh.visible = true;
-      actor.mesh.position.set(pose.x, actor.height / 2, pose.z);
-      actor.label.textContent = `${actor.cls} ${formatDistance(pose.distance, pose.clipped)}`;
-      const point = screenPoint(pose.x, actor.height + 0.15, pose.z);
-      const onScreen = point && point.x >= 0 && point.x <= width && point.y >= 0 && point.y <= height;
-      if (!onScreen) {
-        actor.label.hidden = true;
-        continue;
-      }
+function show(t) {
+  const width = stage.clientWidth;
+  const height = stage.clientHeight;
+  const labeled = [];
+
+  for (const actor of actors) {
+    const pose = poseAt(actor.samples, t);
+    if (!pose) {
+      // Out of view: hide everything, so no old lines are left behind.
+      actor.mesh.visible = false;
+      actor.trail.mesh.visible = false;
+      actor.prediction.mesh.visible = false;
+      actor.label.hidden = true;
+      continue;
+    }
+    actor.mesh.visible = true;
+    actor.mesh.position.set(pose.x, actor.height / 2, pose.z);
+
+    if (view.trails) drawTrail(actor.trail, trailAt(actor.samples, t));
+    else actor.trail.mesh.visible = false;
+
+    const guess = view.predict ? predictAt(actor.samples, t, actor.cls) : null;
+    if (guess) {
+      drawPrediction(actor.prediction, guess.points);
+      // Turn the box to face where it's going.
+      const end = guess.points.at(-1);
+      actor.mesh.rotation.y = Math.atan2(end.x - pose.x, end.z - pose.z);
+    } else {
+      actor.prediction.mesh.visible = false;
+    }
+
+    const point = toScreen(pose.x, actor.height + 0.2, pose.z);
+    if (point && point.x >= 0 && point.x <= width && point.y >= 0 && point.y <= height) {
+      actor.label.textContent = `#${actor.id} ${actor.cls} ${formatDistance(pose.distance, pose.atMost)}`;
       labeled.push({ actor, point, distance: pose.distance });
+    } else {
+      actor.label.hidden = true;
     }
-    // Closer shapes keep the name. A nearby label would sit on top of it.
-    labeled.sort((a, b) => a.distance - b.distance);
-    const used = [];
-    for (const item of labeled) {
-      const crowded = used.some((point) => Math.hypot(point.x - item.point.x, point.y - item.point.y) < 78);
-      if (crowded) {
-        item.actor.label.hidden = true;
-        continue;
-      }
-      used.push(item.point);
-      let left = item.point.x;
-      let shift = "-50%";
-      if (left < 90) {
-        shift = "0";
-        left = Math.max(8, left);
-      } else if (left > width - 90) {
-        shift = "-100%";
-        left = Math.min(width - 8, left);
-      }
-      item.actor.label.hidden = false;
-      item.actor.label.style.transform = `translate(${shift}, -120%)`;
-      item.actor.label.style.left = `${left}px`;
-      item.actor.label.style.top = `${item.point.y}px`;
-    }
-    renderer.render(scene, camera);
   }
 
-  let hold = null;
-  clip.addEventListener("seeked", () => {
-    if (hold == null) show(clip.currentTime || 0);
+  // Nearer objects get their label first; a label that would overlap one
+  // already placed is hidden.
+  labeled.sort((a, b) => a.distance - b.distance);
+  const placed = []; // rectangles of labels already shown
+  for (const { actor, point } of labeled) {
+    actor.label.hidden = false;
+    const w = actor.label.offsetWidth;
+    const h = actor.label.offsetHeight;
+    // Centered above the shape, but kept inside the picture.
+    const left = Math.min(Math.max(point.x - w / 2, 2), width - w - 2);
+    const rect = { left, right: left + w, top: point.y - h, bottom: point.y };
+    const overlaps = placed.some((r) => rect.left < r.right + 4 && rect.right + 4 > r.left && rect.top < r.bottom && rect.bottom > r.top);
+    if (overlaps) {
+      actor.label.hidden = true;
+      continue;
+    }
+    placed.push(rect);
+    actor.label.style.left = `${left}px`;
+    actor.label.style.top = `${rect.top}px`;
+  }
+  renderer.render(scene, camera);
+}
+
+// ---------------------------------------------------------------------------
+// Controls: one play button and one slider for both sides
+// ---------------------------------------------------------------------------
+
+function formatTime(seconds) {
+  const s = Math.max(0, seconds || 0);
+  return `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, "0")}`;
+}
+
+function updateControls() {
+  const playing = !video.paused && !video.ended;
+  playButton.textContent = playing ? "❚❚ Pause" : "▶ Play";
+  playButton.setAttribute("aria-label", playing ? "Pause" : "Play");
+  const duration = video.duration || 0;
+  if (!scrubbing) scrub.value = duration ? String(video.currentTime / duration) : "0";
+  timeText.textContent = `${formatTime(video.currentTime)} / ${formatTime(duration)}`;
+}
+
+function togglePlay() {
+  if (video.paused || video.ended) video.play().catch(() => {});
+  else video.pause();
+}
+
+let scrubbing = false;
+scrub.addEventListener("pointerdown", () => { scrubbing = true; });
+scrub.addEventListener("pointerup", () => { scrubbing = false; });
+scrub.addEventListener("input", () => {
+  if (video.duration) video.currentTime = Number(scrub.value) * video.duration;
+});
+playButton.addEventListener("click", togglePlay);
+document.addEventListener("keydown", (event) => {
+  const typing = ["INPUT", "SELECT", "TEXTAREA"].includes(event.target.tagName) && event.target.type !== "range";
+  if (event.code === "Space" && !typing) {
+    event.preventDefault();
+    togglePlay();
+  }
+});
+for (const name of ["play", "pause", "ended", "loadedmetadata"]) video.addEventListener(name, updateControls);
+
+function setPressed(button, on) {
+  button.setAttribute("aria-pressed", String(on));
+}
+trailsButton.addEventListener("click", () => {
+  view.trails = !view.trails;
+  setPressed(trailsButton, view.trails);
+});
+predictButton.addEventListener("click", () => {
+  view.predict = !view.predict;
+  setPressed(predictButton, view.predict);
+});
+
+// Swap the left video between the clean copy and the one with boxes,
+// keeping the same moment and play state.
+function setVideoFile(file) {
+  const at = video.currentTime;
+  const wasPlaying = !video.paused && !video.ended;
+  video.src = `output/${file}`;
+  video.addEventListener("loadedmetadata", () => {
+    video.currentTime = at;
+    if (wasPlaying) video.play().catch(() => {});
+  }, { once: true });
+}
+function showTracked(on) {
+  view.tracked = on;
+  setPressed(originalButton, !on);
+  setPressed(trackedButton, on);
+  if (view.clip) setVideoFile(on ? view.clip.tracked : view.clip.original);
+}
+originalButton.addEventListener("click", () => showTracked(false));
+trackedButton.addEventListener("click", () => showTracked(true));
+
+// ---------------------------------------------------------------------------
+// Loading clips
+// ---------------------------------------------------------------------------
+
+function resize() {
+  const width = stage.clientWidth;
+  const height = stage.clientHeight;
+  if (width < 2 || height < 2) return;
+  renderer.setSize(width, height, false);
+  camera.aspect = width / height;
+  camera.updateProjectionMatrix();
+}
+
+async function loadClip(clip, startAt = 0) {
+  status.textContent = "";
+  video.pause();
+  const response = await fetch(`output/${clip.data}`);
+  if (!response.ok) throw new Error(`Could not load output/${clip.data}. Run tracks.py again.`);
+  const data = await response.json();
+
+  view.clip = clip;
+  document.documentElement.style.setProperty("--aspect", `${data.width} / ${data.height}`);
+  camera.fov = vfovDeg(data.width, data.height, data.focal_px);
+  buildActors(data);
+  resize();
+
+  video.src = `output/${view.tracked ? clip.tracked : clip.original}`;
+  video.addEventListener("loadedmetadata", () => { video.currentTime = startAt; }, { once: true });
+  const url = new URL(location.href);
+  url.searchParams.set("clip", clip.name);
+  history.replaceState(null, "", url);
+}
+
+function tick() {
+  show(video.currentTime || 0);
+  updateControls();
+  requestAnimationFrame(tick);
+}
+
+async function main() {
+  if (location.protocol === "file:") {
+    throw new Error("This page needs the small local server.\nIn Terminal, in the project folder, run:  python3 serve.py\nThen open http://localhost:8000");
+  }
+  const response = await fetch("output/clips.json");
+  if (!response.ok) {
+    throw new Error("No clips yet. Make one with:\n  .venv/bin/python tracks.py path/to/clip.mov");
+  }
+  const clips = await response.json();
+  if (!clips.length) throw new Error("output/clips.json is empty. Run tracks.py on a video first.");
+
+  for (const clip of clips) select.append(new Option(clip.name, clip.name));
+  const params = new URLSearchParams(location.search);
+  const first = clips.find((clip) => clip.name === params.get("clip")) || clips[0];
+  select.value = first.name;
+  select.addEventListener("change", () => {
+    const clip = clips.find((c) => c.name === select.value);
+    loadClip(clip).catch((error) => { status.textContent = error.message; });
   });
 
-  function tick() {
-    show(hold == null ? clip.currentTime || 0 : hold);
-    requestAnimationFrame(tick);
-  }
-
-  resize();
   new ResizeObserver(resize).observe(stage);
-  show(0);
+  // ?t=8.5 in the address opens the clip at 8.5 seconds.
+  await loadClip(first, Number(params.get("t")) || 0);
   requestAnimationFrame(tick);
-
-  window.__street = {
-    show(t) {
-      hold = t;
-      show(t);
-    },
-    release() {
-      hold = null;
-    },
-    actor(id) {
-      const actor = actors.find((item) => item.id === id);
-      if (!actor || !actor.mesh.visible) return null;
-      return {
-        id,
-        cls: actor.cls,
-        x: actor.mesh.position.x,
-        y: actor.mesh.position.y,
-        z: actor.mesh.position.z,
-      };
-    },
-    cameraForward() {
-      const fwd = new THREE.Vector3();
-      camera.getWorldDirection(fwd);
-      return { x: fwd.x, y: fwd.y, z: fwd.z };
-    },
-    screenRight() {
-      camera.updateMatrixWorld();
-      const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0);
-      return { x: right.x, y: right.y, z: right.z };
-    },
-    groundNormal() {
-      const normal = groundFacesUp(ground);
-      return { x: normal.x, y: normal.y, z: normal.z };
-    },
-    visibleIds() {
-      return actors.filter((actor) => actor.mesh.visible).map((actor) => actor.id);
-    },
-  };
-
-  if (location.hash === "#probe") {
-    window.__street.show(8.767);
-    const probe = document.querySelector("#probe");
-    probe.hidden = false;
-    probe.textContent = "waiting";
-  }
 }
 
 main().catch((error) => {
   status.textContent = error.message || String(error);
-  window.__errors.push(status.textContent);
 });

@@ -4,84 +4,137 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Street vision</title>
+  <link rel="icon" href="data:,">
   <style>
-    :root { color-scheme: dark; }
+    :root {
+      color-scheme: dark;
+      --bg: #10141a;
+      --panel: #171d25;
+      --line: #2a3542;
+      --text: #e7eef6;
+      --muted: #a9b7c6;
+      --accent: #5fb4ff;
+      --aspect: 16 / 9;
+    }
     * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font: 16px/1.45 system-ui, sans-serif;
-      background: #10141a;
-      color: #e7eef6;
+    body { margin: 0; font: 15px/1.45 system-ui, sans-serif; background: var(--bg); color: var(--text); }
+    header {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px;
+      padding: 16px 20px 0;
     }
-    header { padding: 18px 20px 0; }
-    h1 { margin: 0 0 4px; font-size: 22px; }
-    header p, .hint { margin: 0; color: #a9b7c6; }
-    main {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 16px;
-      padding: 16px 20px 8px;
+    h1 { margin: 0; font-size: 20px; }
+    header label { color: var(--muted); }
+    select, button {
+      font: inherit; color: var(--text); background: var(--panel);
+      border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px;
     }
-    h2 { margin: 0 0 8px; font-size: 14px; color: #c5d2df; }
+    button { cursor: pointer; }
+    button:hover { border-color: #3d5166; }
+    button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    button[aria-pressed="true"] { background: #1e3a55; border-color: var(--accent); }
+
+    .estimate {
+      margin: 12px 20px 0; padding: 8px 12px; border-radius: 6px;
+      background: #2b2414; border: 1px solid #6b5520; color: #f3dca0;
+    }
+
+    main { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; padding: 12px 20px 0; }
+    .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; min-height: 32px; }
+    h2 { margin: 0; font-size: 14px; color: #c5d2df; font-weight: 600; }
+    .segmented { display: inline-flex; }
+    .segmented button { border-radius: 0; }
+    .segmented button:first-child { border-radius: 6px 0 0 6px; }
+    .segmented button:last-child { border-radius: 0 6px 6px 0; border-left: 0; }
+
     video, #stage {
-      width: 100%;
-      aspect-ratio: 16 / 9;
-      background: #000;
-      display: block;
+      width: 100%; aspect-ratio: var(--aspect); max-height: 70vh;
+      background: #000; display: block; border-radius: 4px;
     }
-    #stage { position: relative; }
+    video { object-fit: contain; }
+    #stage { position: relative; overflow: hidden; }
     #view { width: 100%; height: 100%; display: block; }
-    #labels {
-      position: absolute;
-      inset: 0;
-      overflow: hidden;
-      pointer-events: none;
-    }
+    #labels { position: absolute; inset: 0; pointer-events: none; }
     .tag {
-      position: absolute;
-      transform: translate(-50%, -120%);
-      padding: 2px 6px;
-      border-radius: 4px;
-      background: rgba(8, 12, 16, 0.78);
-      color: #f4f7fb;
-      font-size: 12px;
-      white-space: nowrap;
+      position: absolute; padding: 1px 6px; border-radius: 4px;
+      background: rgba(8, 12, 16, 0.8); color: #f4f7fb; font-size: 12px; white-space: nowrap;
     }
-    #status, .hint { padding: 8px 20px 20px; }
-    #status { color: #f0a0a0; }
-    #probe {
-      margin: 0;
-      padding: 0 20px 20px;
-      white-space: pre-wrap;
-      font: 12px/1.4 ui-monospace, monospace;
-      color: #c5d2df;
+
+    .controls {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px;
+      margin: 12px 20px 0; padding: 10px 12px;
+      background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
     }
-    @media (max-width: 800px) {
-      main { grid-template-columns: 1fr; }
-    }
+    #play { min-width: 84px; }
+    #scrub { flex: 1 1 240px; accent-color: var(--accent); }
+    #time { font-variant-numeric: tabular-nums; color: var(--muted); min-width: 110px; }
+
+    .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; padding: 10px 20px 0; color: var(--muted); font-size: 13px; }
+    .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+    .line-solid, .line-dots { display: inline-block; width: 22px; margin-right: 5px; vertical-align: 3px; border-top: 3px solid var(--muted); }
+    .line-dots { border-top-style: dotted; }
+
+    #status { padding: 10px 20px; color: #f0a0a0; white-space: pre-wrap; }
+    #status:empty { display: none; }
+    .hint { padding: 8px 20px 24px; margin: 0; color: var(--muted); font-size: 13px; }
+
+    @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
   </style>
 </head>
 <body>
   <header>
     <h1>Street vision</h1>
-    <p>IMG_3667. The original clip is on the left. Simple shapes on the right stand where each person, car, and bike was seen.</p>
+    <label>Clip <select id="clip-select" aria-label="Choose a clip"></select></label>
   </header>
+
+  <p class="estimate" role="note">
+    <strong>Estimates, not measurements.</strong>
+    Distances and 3D positions are guessed from how tall each box looks, using typical heights
+    (person 1.7 m, car 1.5 m). They can easily be 20% or more off. “&lt;12 m?” means the box is
+    cut off at the top or bottom, so the object is probably closer.
+  </p>
+
   <main>
     <section>
-      <h2>Original</h2>
-      <video id="clip" src="output/IMG_3667.MOV" controls playsinline preload="auto"></video>
+      <div class="panel-head">
+        <h2>Video</h2>
+        <div class="segmented" role="group" aria-label="Video shown">
+          <button id="show-original" aria-pressed="true">Original</button>
+          <button id="show-tracked" aria-pressed="false">Tracked boxes</button>
+        </div>
+      </div>
+      <video id="clip" playsinline muted preload="auto"></video>
     </section>
     <section>
-      <h2>3D scene</h2>
+      <div class="panel-head"><h2>3D scene (seen from the phone)</h2></div>
       <div id="stage">
         <canvas id="view"></canvas>
         <div id="labels"></div>
       </div>
     </section>
   </main>
-  <p id="status"></p>
-  <p class="hint">Press play on the clip. The shapes use that same time. Distances are estimates from how tall each box looks. A ? means the box was cut off.</p>
-  <pre id="probe" hidden></pre>
+
+  <div class="controls">
+    <button id="play" aria-label="Play">▶ Play</button>
+    <input id="scrub" type="range" min="0" max="1" step="0.001" value="0" aria-label="Time in clip">
+    <span id="time">0:00.0 / 0:00.0</span>
+    <button id="toggle-trails" aria-pressed="true">Trails</button>
+    <button id="toggle-predict" aria-pressed="true">Predicted paths</button>
+  </div>
+
+  <div class="legend">
+    <span><span class="swatch" style="background:#ff8c3c"></span>person</span>
+    <span><span class="swatch" style="background:#2896ff"></span>car</span>
+    <span><span class="swatch" style="background:#5ac850"></span>bicycle</span>
+    <span><span class="swatch" style="background:#3cdcc8"></span>motorcycle</span>
+    <span><span class="line-solid"></span>where it was (last 3 s, fading)</span>
+    <span><span class="line-dots"></span>where it may go (next 2 s, if moving)</span>
+  </div>
+
+  <p id="status" role="status"></p>
+  <p class="hint">
+    Space bar plays and pauses. The 3D camera stands where the phone was, so if the phone moved, the whole
+    scene moves with it. Predictions assume each object keeps its recent speed and direction.
+  </p>
   <script type="module" src="scene.mjs"></script>
 </body>
 </html>
