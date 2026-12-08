@@ -1,16 +1,23 @@
 """Stage 2: rough distance, in meters, for each box.
 
-A phone has no depth sensor. Distance comes from how tall the box is:
+A phone has no depth sensor. Distance comes from how tall the box looks:
 
     distance = focal_length_px * real_height_m / box_height_px
 
-The focal length is for a typical phone wide camera: about 67 degrees
-across a 16:9 frame (around a 26mm full-frame lens). A box cut off at
-the top or bottom loses part of its height, so that distance is marked
-with a question mark.
+So a 1.7 m person whose box is 200 px tall, with a focal length of 1400 px,
+is about 1400 * 1.7 / 200 = 12 m away. All distances are estimates:
+a tall person looks closer, a child looks farther, a hill or a tilted phone
+adds error. Expect roughly +/- 20% at best.
+
+Boxes cut off by the edge of the frame:
+  - cut at the TOP or BOTTOM: we only see part of the height, so the box looks
+    shorter and the object looks farther than it is. The number is a maximum:
+    shown as "<12 m?".
+  - cut at the LEFT or RIGHT: the height is fine, but the box center is
+    pulled inward, so the sideways position is less reliable.
 
 Usage:
-    .venv/bin/python distance.py output/IMG_3667.MOV
+    .venv/bin/python distance.py path/to/clip.mov
 """
 
 import math
@@ -18,9 +25,9 @@ import sys
 from pathlib import Path
 
 import cv2
-from ultralytics import YOLO
 
 import detect
+import lens
 
 # Typical real heights. A taller object than this will look closer than it is.
 HEIGHT_M = {
@@ -30,158 +37,119 @@ HEIGHT_M = {
     "motorcycle": 1.2,
 }
 
-# Horizontal field of view for a phone wide camera, 16:9 video.
-HFOV_DEG = 67.3
+# A box this close to the frame edge (as a share of the frame) counts as cut off.
+EDGE_MARGIN = 0.01
 
 
-def focal_length_px(width):
-    return (width / 2) / math.tan(math.radians(HFOV_DEG / 2))
+def focal_length_px(width, height, long_side_fov_deg):
+    """Focal length in pixels. The field of view is measured along the long side."""
+    long_side = max(width, height)
+    return (long_side / 2) / math.tan(math.radians(long_side_fov_deg / 2))
 
 
-def estimate_distance(name, box, frame_height, focal_px):
+def cut_edges(box, width, height):
+    """Which frame edges a box touches, e.g. ["left", "bottom"]."""
     x1, y1, x2, y2 = box
+    mx = width * EDGE_MARGIN
+    my = height * EDGE_MARGIN
+    edges = []
+    if x1 <= mx:
+        edges.append("left")
+    if x2 >= width - mx:
+        edges.append("right")
+    if y1 <= my:
+        edges.append("top")
+    if y2 >= height - my:
+        edges.append("bottom")
+    return edges
+
+
+def estimate_distance(name, box, width, height, focal_px):
+    """Return (meters, edges, at_most), or (None, edges, False) for a tiny box.
+
+    at_most is True when the top or bottom is cut off: the real distance is
+    probably smaller than the number.
+    """
+    x1, y1, x2, y2 = box
+    edges = cut_edges(box, width, height)
     pixel_h = y2 - y1
-    if pixel_h < 2:
-        return None, True
-    # Top or bottom of the frame means the real object continues out of shot.
-    clipped = y1 <= 2 or y2 >= frame_height - 2
+    if pixel_h < 4:
+        return None, edges, False
     meters = focal_px * HEIGHT_M[name] / pixel_h
-    return meters, clipped
+    at_most = "top" in edges or "bottom" in edges
+    return meters, edges, at_most
 
 
-def format_distance(meters, clipped):
+def format_distance(meters, at_most):
     shown = max(1, round(meters))
-    if clipped:
-        return f"~{shown} m?"
+    if at_most:
+        return f"<{shown} m?"
     return f"~{shown} m"
-
-
-def percentile(values, p):
-    if not values:
-        return None
-    ordered = sorted(values)
-    index = int(round((len(ordered) - 1) * p))
-    return ordered[index]
 
 
 def process(model, src):
     out_dir = Path("output")
     out_dir.mkdir(exist_ok=True)
     dst = out_dir / f"{src.stem}_distance.mp4"
-
-    cap = cv2.VideoCapture(str(src))
-    cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
-    if not cap.isOpened():
-        print(f"Could not open {src}. Export it as an H.264 .mp4 and try again.")
-        return 1
-
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    if fps < 1:
-        fps = 30.0
-    frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    _, fps, _ = detect.open_video(src)
+    fov, mm, source = lens.long_side_fov_deg(src)
     print(f"{src.name}: estimating distance for people, cars, and bikes")
+    print(f"  Lens: {mm:g}mm-equivalent, {fov:.1f}° across the long side ({source})")
 
     writer = None
-    codec = None
     focal_px = None
-    seen = 0
-    # Distances from boxes that are fully in frame, per class.
-    clear = {name: [] for name in HEIGHT_M}
-    clipped_count = {name: 0 for name in HEIGHT_M}
-    batch = []
+    full = {name: [] for name in HEIGHT_M}  # distances from boxes fully in frame
+    cut_count = {name: 0 for name in HEIGHT_M}
 
-    def flush():
-        nonlocal writer, codec, focal_px, seen
-        if not batch:
-            return
-        results = model.predict(batch, classes=list(detect.KEEP), conf=0.35, verbose=False)
-        for frame, result in zip(batch, results):
-            if writer is None:
-                height, width = frame.shape[:2]
-                focal_px = focal_length_px(width)
-                writer, codec = detect.open_writer(dst, fps, (width, height))
-                if writer is None:
-                    print("Could not create the output video.")
-                    return 1
-                print(f"  {width}x{height} at {fps:.1f} fps, about {frame_count} frames")
-                print(f"  Using a {HFOV_DEG:.0f}° wide view, focal length {focal_px:.0f} px")
+    for _, frame, boxes in detect.frames_with_boxes(model, src):
+        height, width = frame.shape[:2]
+        if writer is None:
+            focal_px = focal_length_px(width, height, fov)
+            print(f"  {width}x{height} at {fps:.1f} fps, focal length {focal_px:.0f} px")
+            writer = detect.open_writer(dst, fps, (width, height))
+        for det in boxes:
+            name = det["class"]
+            meters, edges, at_most = estimate_distance(name, det["box"], width, height, focal_px)
+            if meters is None:
+                continue
+            if edges:
+                cut_count[name] += 1
+            else:
+                full[name].append(meters)
+            x1, y1, x2, y2 = det["box"]
+            color = detect.COLORS[name]
+            cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+            detect.draw_label(frame, f"{name} {format_distance(meters, at_most)}", x1, y1, color)
+        writer.write(frame)
 
-            frame_h = frame.shape[0]
-            if result.boxes is not None:
-                for box in result.boxes:
-                    name = detect.KEEP[int(box.cls[0])]
-                    x1, y1, x2, y2 = (int(v) for v in box.xyxy[0])
-                    meters, cut = estimate_distance(name, (x1, y1, x2, y2), frame_h, focal_px)
-                    if meters is None:
-                        continue
-                    if cut:
-                        clipped_count[name] += 1
-                    else:
-                        clear[name].append(meters)
-                    color = detect.COLORS[name]
-                    cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-                    detect.draw_label(frame, f"{name} {format_distance(meters, cut)}", x1, y1, color)
-            writer.write(frame)
-            seen += 1
-            if seen % 30 == 0:
-                total = f"{frame_count}" if frame_count > 0 else "?"
-                print(f"  {seen}/{total} frames")
-        batch.clear()
-        return None
-
-    while True:
-        ok, frame = cap.read()
-        if not ok:
-            break
-        batch.append(frame)
-        if len(batch) == 8:
-            failed = flush()
-            if failed:
-                cap.release()
-                return failed
-    failed = flush()
-    cap.release()
-    if writer is not None:
-        writer.release()
-    if failed:
-        return failed
-    if seen == 0:
+    if writer is None:
         print(f"No frames read from {src}")
         return 1
-
-    print(f"Wrote {dst} ({seen} frames, codec {codec})")
-    print("Distances use full boxes only. A ? on the video means the box is cut off.")
-    print("Assumed heights: " + ", ".join(f"{name} {meters:.1f} m" for name, meters in HEIGHT_M.items()))
-    for name in ("person", "car", "bicycle", "motorcycle"):
-        values = clear[name]
-        cut = clipped_count[name]
-        if not values and cut == 0:
-            print(f"  {name}: none")
+    writer.release()
+    print(f"Wrote {dst}")
+    print("Assumed heights: " + ", ".join(f"{n} {m:.1f} m" for n, m in HEIGHT_M.items()))
+    for name, values in full.items():
+        if not values and not cut_count[name]:
             continue
-        if not values:
-            print(f"  {name}: {cut} cut-off boxes, no full box to measure")
-            continue
-        mid = percentile(values, 0.5)
-        low = percentile(values, 0.1)
-        high = percentile(values, 0.9)
-        print(
-            f"  {name}: {len(values)} full boxes, typical {mid:.0f} m, "
-            f"most between {low:.0f} m and {high:.0f} m, {cut} cut off"
-        )
+        values.sort()
+        if values:
+            mid = values[len(values) // 2]
+            print(f"  {name}: {len(values)} full boxes, typical {mid:.0f} m, "
+                  f"{cut_count[name]} touching an edge")
+        else:
+            print(f"  {name}: {cut_count[name]} boxes, all touching an edge")
     return 0
 
 
 def main():
     if len(sys.argv) != 2:
-        print("Usage: .venv/bin/python distance.py output/IMG_3667.MOV")
+        print("Usage: .venv/bin/python distance.py path/to/clip.mov")
         sys.exit(1)
     src = Path(sys.argv[1])
     if not src.is_file():
         print(f"Could not find a video at {src}")
         sys.exit(1)
-    print("Loading yolov8n.pt...")
-    model = YOLO("yolov8n.pt")
-    sys.exit(process(model, src))
+    sys.exit(process(detect.load_model(), src))
 
 
 if __name__ == "__main__":
