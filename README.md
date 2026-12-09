@@ -10,6 +10,8 @@ where boxes stand in for the people, cars and bikes, and move as they did.
   - dotted **predicted paths** showing where it may go in the next 2 seconds.
 - One play/pause button and one time slider control both sides.
 
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue) ![Three.js r170](https://img.shields.io/badge/three.js-r170-black) ![Licence: AGPL-3.0](https://img.shields.io/badge/licence-AGPL--3.0-green)
+
 It doesn't run live. A Python script processes the video first, then the page
 plays it back.
 
@@ -18,6 +20,18 @@ plays it back.
 > (person 1.7 m, car 1.5 m). Expect errors of 20% or more: a van looks
 > closer than it is, a child farther, and a person half-hidden behind a
 > car looks much farther away.
+
+## What's in the repo
+
+| File | Role |
+|---|---|
+| `tracks.py` | The main script: detection, distance, tracking, smoothing, JSON and videos. |
+| `detect.py`, `distance.py`, `lens.py`, `blur.py` | The stages on their own, plus face and plate blurring. |
+| `serve.py` | Local web server for the page and the `output/` clips. |
+| `index.html`, `scene.mjs` | The page: video player, controls and the 3D scene. |
+| `models.mjs`, `placement.mjs` | Car, person and bike models; placement, road, trails and predictions. |
+| `test_pipeline.py`, `test_placement.mjs` | Tests for the Python and JavaScript sides. |
+| `vendor/` | A copy of Three.js, so the page works offline. |
 
 ## Setup (once)
 
