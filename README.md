@@ -75,7 +75,7 @@ The YOLOv8 model (`yolov8n.pt`, about 6 MB) downloads by itself the first time.
 
 3. **Open http://localhost:8000** and pick a clip. Press Ctrl+C in the terminal to stop the server.
 
-   Tip: `http://localhost:8000/?clip=IMG_3667&t=8.5` opens a clip at 8.5 seconds.
+   Tip: `http://localhost:8000/?clip=IMG_3667&t=8.5` opens a clip at 8.5 seconds, and adding `&view=tracked` shows the tracked boxes.
 
 The page needs the server; opening `index.html` by double-clicking won't work.
 

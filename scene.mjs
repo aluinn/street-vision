@@ -537,7 +537,8 @@ async function main() {
   });
 
   new ResizeObserver(resize).observe(stage);
-  // ?t=8.5 in the address opens the clip at 8.5 seconds.
+  // ?view=tracked opens with the tracked boxes; ?t=8.5 opens at 8.5 seconds.
+  if (params.get("view") === "tracked") showTracked(true);
   await loadClip(first, Number(params.get("t")) || 0);
   requestAnimationFrame(tick);
 }
