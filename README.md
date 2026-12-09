@@ -4,7 +4,7 @@ A small demo inspired by self-driving car visualisations. Film a short street
 video on your phone, and a web page shows the video next to a simple 3D scene
 where boxes stand in for the people, cars and bikes, and move as they did.
 
-![Street Vision showing a blurred street clip next to its 3D scene](docs/screenshot.png)
+![Street Vision showing a blurred street clip next to its 3D scene](docs/screenshot-tracked.png)
 
 - **Left:** the video, either clean or with tracked boxes, IDs and distances.
 - **Right:** a 3D view from where the phone was, with:
